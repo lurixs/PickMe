@@ -3,7 +3,6 @@ package com.lurixs.pickme
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Color
-import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
@@ -171,6 +170,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun toggleLike(post: PostItem, position: Int) {
+        if (position == RecyclerView.NO_POSITION) return
         post.isLiked = !post.isLiked
         adapter.notifyItemChanged(position)
 
@@ -238,7 +238,6 @@ class MainActivity : AppCompatActivity() {
                 ).joinToString(" ")
 
                 val encodedTags = URLEncoder.encode(queryTags, "UTF-8")
-                // Берем случайную из первых 15 страниц по тегу, чтобы лента не повторялась
                 val pid = if (recommendedTag != null) Random.nextInt(0, 10) else Random.nextInt(0, 30)
 
                 val urlString = "https://api.rule34.xxx/index.php?page=dapi&s=post&q=index&json=1&limit=20&pid=$pid&user_id=$userId&api_key=$apiKey&tags=$encodedTags"
@@ -263,7 +262,6 @@ class MainActivity : AppCompatActivity() {
                         val sampleUrl = obj.optString("sample_url").ifEmpty { fileUrl }
                         val tagsRaw = obj.optString("tags")
 
-                        // Фильтруем видео (mp4/webm), оставляем картинки и gif
                         val lower = fileUrl.lowercase()
                         if (id !in existingIds && (lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") || lower.endsWith(".gif"))) {
                             newItems.add(
@@ -386,7 +384,6 @@ class FeedAdapter(
             FrameLayout.LayoutParams.MATCH_PARENT
         ))
 
-        // Подпись с тегами внизу слева
         val tagsText = TextView(context).apply {
             setTextColor(Color.WHITE)
             textSize = 13f
@@ -403,7 +400,6 @@ class FeedAdapter(
         }
         container.addView(tagsText, tagsParams)
 
-        // Правая панель кнопок в стиле TikTok
         val rightPanel = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -448,7 +444,6 @@ class FeedAdapter(
     override fun onBindViewHolder(holder: PostViewHolder, position: Int) {
         val item = items[position]
 
-        // Грузим превью/оригинал (для GIF берем сразу fileUrl)
         val urlToLoad = if (item.fileUrl.endsWith(".gif", ignoreCase = true)) item.fileUrl else item.sampleUrl
         holder.imageView.load(urlToLoad, imageLoader) {
             crossfade(true)
@@ -457,7 +452,7 @@ class FeedAdapter(
         holder.tagsText.text = item.tags.take(8).joinToString("  ") { "#$it" }
         holder.likeBtn.text = if (item.isLiked) "❤️" else "🤍"
 
-        holder.likeBtn.setOnClickListener { onLikeClick(item, holder.bindingAdapterPosition) }
+        holder.likeBtn.setOnClickListener { onLikeClick(item, holder.adapterPosition) }
         holder.saveBtn.setOnClickListener { onSaveClick(item) }
         holder.settingsBtn.setOnClickListener { onSettingsClick() }
     }
