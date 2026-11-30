@@ -161,12 +161,21 @@ class FeedAdapter(
             .start()
     }
 
+    // Частичное обновление: меняем только сердечко без перезагрузки картинки (убирает мигание)
+    override fun onBindViewHolder(holder: PostViewHolder, position: Int, payloads: MutableList<Any>) {
+        if (payloads.contains("LIKE_UPDATE")) {
+            holder.likeBtn.text = if (items[position].isLiked) "❤️" else "🤍"
+        } else {
+            super.onBindViewHolder(holder, position, payloads)
+        }
+    }
+
     override fun onBindViewHolder(holder: PostViewHolder, position: Int) {
         val item = items[position]
 
         val urlToLoad = if (item.fileUrl.endsWith(".gif", ignoreCase = true)) item.fileUrl else item.sampleUrl
         holder.imageView.load(urlToLoad, imageLoader) {
-            crossfade(true)
+            crossfade(false)
         }
 
         holder.tagsText.text = item.tags.take(8).joinToString("  ") { "#$it" }
