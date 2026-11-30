@@ -3,18 +3,13 @@ package com.lurixs.pickme
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Color
-import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.SystemClock
 import android.provider.MediaStore
-import android.text.TextUtils
-import android.view.GestureDetector
 import android.view.Gravity
-import android.view.MotionEvent
 import android.view.View
-import android.view.ViewGroup
 import android.widget.*
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
@@ -24,7 +19,6 @@ import androidx.viewpager2.widget.ViewPager2
 import coil.ImageLoader
 import coil.decode.GifDecoder
 import coil.decode.ImageDecoderDecoder
-import coil.load
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -52,11 +46,9 @@ class MainActivity : AppCompatActivity() {
     private val seenPostIds = mutableSetOf<Long>()
     private var isLoading = false
 
-    // Трекинг времени просмотра текущего поста
     private var currentPosition = -1
     private var postEnterTimeMs = 0L
 
-    // Общие системные/базовые теги, которые не описывают конкретный сюжет или стиль
     private val genericTags = setOf(
         "highres", "absurdres", "solo", "1girl", "1boy", "2girls", "female", "male",
         "looking_at_viewer", "simple_background", "white_background", "monochrome",
@@ -106,10 +98,7 @@ class MainActivity : AppCompatActivity() {
         viewPager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
             override fun onPageSelected(position: Int) {
                 super.onPageSelected(position)
-
-                // Фиксируем время, проведенное на предыдущем фото, перед переходом на новое
                 evaluatePreviousPostEngagement()
-
                 currentPosition = position
                 postEnterTimeMs = SystemClock.elapsedRealtime()
 
@@ -167,12 +156,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun saveSeenHistory() {
-        // Храним последние 1500 просмотренных ID, чтобы посты не повторялись
         val recent = seenPostIds.toList().takeLast(1500).joinToString(",")
         getPrefs().edit().putString("seen_ids", recent).apply()
     }
 
-    // Оценка вовлеченности: долгий просмотр поднимает теги, быстрый пропуск — опускает
     private fun evaluatePreviousPostEngagement() {
         if (currentPosition !in posts.indices || postEnterTimeMs == 0L) return
 
@@ -180,14 +167,13 @@ class MainActivity : AppCompatActivity() {
         val post = posts[currentPosition]
         seenPostIds.add(post.id)
 
-        // Если пост лайкнули, баллы уже начислены при лайке
         if (post.isLiked) return
 
         val delta = when {
-            elapsedMs < 1500L -> -2   // Быстро пролистнул (< 1.5 сек) — понижаем приоритет этих тегов
-            elapsedMs in 4000L..9999L -> 1 // Задержался (4-10 сек) — легкий интерес
-            elapsedMs >= 10000L -> 2  // Долго рассматривал (> 10 сек) — явный интерес
-            else -> 0                 // Обычный беглый просмотр (1.5-4 сек) — нейтрально
+            elapsedMs < 1500L -> -2
+            elapsedMs in 4000L..9999L -> 1
+            elapsedMs >= 10000L -> 2
+            else -> 0
         }
 
         if (delta != 0) {
@@ -199,15 +185,12 @@ class MainActivity : AppCompatActivity() {
         val prefs = getPrefs()
         val editor = prefs.edit()
 
-        // Берем только содержательные теги (исключаем слишком короткие и общие)
         val meaningfulTags = tags.filter { it.length > 2 && it !in genericTags }
-        // Ограничиваем до 12 случайных тегов поста, чтобы один пост не перекашивал весь профиль
         val targetTags = if (meaningfulTags.size > 12) meaningfulTags.shuffled().take(12) else meaningfulTags
 
         for (tag in targetTags) {
             val key = "tag_score_$tag"
             val current = prefs.getInt(key, 0)
-            // Допускаем уход в небольшой минус (-10), чтобы нелюбимые теги подавлялись
             val updated = (current + delta).coerceIn(-10, 40)
             if (updated == 0) editor.remove(key) else editor.putInt(key, updated)
         }
@@ -270,7 +253,6 @@ class MainActivity : AppCompatActivity() {
         updateTagWeights(post.tags, delta)
     }
 
-    // Выбираем до 3 разных любимых тегов для микса в одной пачке
     private fun pickDiverseRecommendedTags(count: Int): List<String> {
         val all = getPrefs().all
         val positiveTags = mutableListOf<Pair<String, Int>>()
@@ -301,7 +283,6 @@ class MainActivity : AppCompatActivity() {
         return selected
     }
 
-    // Получаем теги с отрицательным весом, чтобы исключать их из выдачи
     private fun getDislikedTags(limit: Int = 5): List<String> {
         return getPrefs().all
             .filter { it.key.startsWith("tag_score_") && (it.value as? Int ?: 0) <= -4 }
@@ -325,7 +306,6 @@ class MainActivity : AppCompatActivity() {
         allTags.addAll(negativeTags)
 
         val encodedTags = URLEncoder.encode(allTags.joinToString(" "), "UTF-8")
-        // Берем более широкий разброс страниц, чтобы не застревать на свежих дублях
         val pid = if (targetTag != null) Random.nextInt(0, 25) else Random.nextInt(0, 60)
 
         val urlString = "https://api.rule34.xxx/index.php?page=dapi&s=post&q=index&json=1&limit=25&pid=$pid&user_id=$userId&api_key=$apiKey&tags=$encodedTags"
@@ -369,7 +349,6 @@ class MainActivity : AppCompatActivity() {
 
         candidates.shuffle()
 
-        // Фильтр разнообразия: не берем больше 2 постов одного автора/загрузчика в одну пачку
         val ownerCounter = mutableMapOf<String, Int>()
         val diverseResult = mutableListOf<PostItem>()
 
@@ -402,7 +381,6 @@ class MainActivity : AppCompatActivity() {
                 val negativeTags = getDislikedTags(5)
                 val mixedBatch = mutableListOf<PostItem>()
 
-                // 1. Подтягиваем по 4 поста по разным понравившимся тегам (для разнообразия тем)
                 for (tag in recommendedTags) {
                     runCatching {
                         fetchBatchFromApi(userId, apiKey, baseTags, tag, negativeTags, maxTake = 4)
@@ -411,7 +389,6 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
-                // 2. Добиваем пачку случайными свежими постами из общей ленты (исследование нового)
                 val discoveryCount = if (recommendedTags.isEmpty()) 15 else 6
                 runCatching {
                     fetchBatchFromApi(userId, apiKey, baseTags, null, negativeTags, maxTake = discoveryCount)
@@ -419,7 +396,6 @@ class MainActivity : AppCompatActivity() {
                     mixedBatch.addAll(batch)
                 }
 
-                // Убираем возможные пересечения между запросами и перемешиваем
                 val uniqueFinal = mixedBatch
                     .distinctBy { it.id }
                     .shuffled()
@@ -494,34 +470,3 @@ class MainActivity : AppCompatActivity() {
         }
     }
 }
-
-class FeedAdapter(
-    private val items: List<PostItem>,
-    private val imageLoader: ImageLoader,
-    private val onLikeClick: (PostItem, Int) -> Unit,
-    private val onDoubleTapLike: (PostItem, Int) -> Unit,
-    private val onSaveClick: (PostItem) -> Unit,
-    private val onSettingsClick: () -> Unit
-) : RecyclerView.Adapter<FeedAdapter.PostViewHolder>() {
-
-    class PostViewHolder(
-        val container: FrameLayout,
-        val imageView: ImageView,
-        val tagsText: TextView,
-        val likeBtn: TextView,
-        val saveBtn: TextView,
-        val settingsBtn: TextView
-    ) : RecyclerView.ViewHolder(container)
-
-    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): PostViewHolder {
-        val context = parent.context
-        val container = FrameLayout(context).apply {
-            layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-            setBackgroundColor(Color.BLACK)
-        }
-
-        val imageView = ImageView(context).apply {
-            scaleType = ImageVie
