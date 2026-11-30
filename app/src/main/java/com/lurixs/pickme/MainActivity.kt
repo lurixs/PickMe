@@ -3,11 +3,14 @@ package com.lurixs.pickme
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.SystemClock
 import android.provider.MediaStore
+import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.widget.*
@@ -39,12 +42,17 @@ data class PostItem(
 
 class MainActivity : AppCompatActivity() {
 
+    private lateinit var rootContainer: FrameLayout
     private lateinit var viewPager: ViewPager2
     private lateinit var adapter: FeedAdapter
     private lateinit var loaderView: ProgressBar
+    private lateinit var activeSearchBadge: TextView
+    private var authOverlay: LinearLayout? = null
+
     private val posts = mutableListOf<PostItem>()
     private val seenPostIds = mutableSetOf<Long>()
     private var isLoading = false
+    private var currentSearchQuery: String = ""
 
     private var currentPosition = -1
     private var postEnterTimeMs = 0L
@@ -72,7 +80,7 @@ class MainActivity : AppCompatActivity() {
             }
             .build()
 
-        val root = FrameLayout(this).apply {
+        rootContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
         }
 
@@ -91,7 +99,7 @@ class MainActivity : AppCompatActivity() {
                 }
             },
             onSaveClick = { post -> saveImageToGallery(post) },
-            onSettingsClick = { showApiDialog() }
+            onSettingsClick = { showAuthScreen(isInitialSetup = false) }
         )
         viewPager.adapter = adapter
 
@@ -108,28 +116,268 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        loaderView = ProgressBar(this).apply {
-            visibility = View.GONE
-        }
-
-        root.addView(viewPager, FrameLayout.LayoutParams(
+        rootContainer.addView(viewPager, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.MATCH_PARENT
         ))
-        root.addView(loaderView, FrameLayout.LayoutParams(
+
+        // Верхняя панель: слева название PickMe, справа поиск
+        setupTopBar()
+
+        loaderView = ProgressBar(this).apply {
+            visibility = View.GONE
+        }
+        rootContainer.addView(loaderView, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.CENTER
         ))
 
-        setContentView(root)
+        setContentView(rootContainer)
 
         val prefs = getPrefs()
         if (prefs.getString("api_key", "").isNullOrEmpty() || prefs.getString("user_id", "").isNullOrEmpty()) {
-            showApiDialog()
+            showAuthScreen(isInitialSetup = true)
         } else {
             loadMorePosts()
         }
+    }
+
+    private fun setupTopBar() {
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(40, 80, 32, 24)
+        }
+
+        val leftBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val appTitle = TextView(this).apply {
+            text = "PickMe"
+            textSize = 24f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            setShadowLayer(6f, 1f, 2f, Color.BLACK)
+        }
+
+        activeSearchBadge = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.parseColor("#FF4081"))
+            visibility = View.GONE
+            setShadowLayer(4f, 1f, 1f, Color.BLACK)
+            setOnClickListener {
+                // Нажатие на активный фильтр сбрасывает поиск обратно в рекомендации
+                applySearchQuery("")
+            }
+        }
+
+        leftBox.addView(appTitle)
+        leftBox.addView(activeSearchBadge)
+
+        val searchBtn = TextView(this).apply {
+            text = "🔍"
+            textSize = 20f
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#66000000"))
+            }
+            layoutParams = LinearLayout.LayoutParams(116, 116)
+            setOnClickListener { showSearchDialog() }
+        }
+
+        topBar.addView(leftBox)
+        topBar.addView(searchBtn)
+
+        rootContainer.addView(topBar, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP
+        ))
+    }
+
+    private fun showSearchDialog() {
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(50, 36, 50, 12)
+        }
+
+        val searchInput = EditText(this).apply {
+            hint = "Введите теги (через пробел)"
+            setText(currentSearchQuery)
+            setSingleLine(true)
+        }
+
+        val hintText = TextView(this).apply {
+            text = "Пример: blue_eyes solo\nЧтобы исключить тег, поставьте минус: -ai_generated"
+            textSize = 12f
+            setTextColor(Color.GRAY)
+            setPadding(0, 16, 0, 0)
+        }
+
+        layout.addView(searchInput)
+        layout.addView(hintText)
+
+        AlertDialog.Builder(this)
+            .setTitle("Поиск по тегам")
+            .setView(layout)
+            .setPositiveButton("Найти") { _, _ ->
+                applySearchQuery(searchInput.text.toString().trim())
+            }
+            .setNeutralButton("Сбросить (Рекомендации)") { _, _ ->
+                applySearchQuery("")
+            }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    private fun applySearchQuery(query: String) {
+        currentSearchQuery = query
+        if (query.isNotEmpty()) {
+            activeSearchBadge.text = "Поиск: $query  ✕"
+            activeSearchBadge.visibility = View.VISIBLE
+        } else {
+            activeSearchBadge.visibility = View.GONE
+        }
+
+        posts.clear()
+        currentPosition = -1
+        adapter.notifyDataSetChanged()
+        loadMorePosts()
+    }
+
+    // Полноэкранное окно входа/подключения аккаунта без лишних полей
+    private fun showAuthScreen(isInitialSetup: Boolean) {
+        if (authOverlay != null) return
+        val prefs = getPrefs()
+
+        val overlay = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.parseColor("#F50D0D10"))
+            setPadding(64, 64, 64, 64)
+            isClickable = true
+            isFocusable = true
+        }
+
+        val logoText = TextView(this).apply {
+            text = "PickMe"
+            textSize = 42f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+        }
+
+        val subtitleText = TextView(this).apply {
+            text = "Вход в персональную ленту"
+            textSize = 15f
+            setTextColor(Color.parseColor("#A0A0AB"))
+            gravity = Gravity.CENTER
+            setPadding(0, 12, 0, 64)
+        }
+
+        fun styleInputField(hintStr: String, initialValue: String, isNumeric: Boolean = false): EditText {
+            return EditText(this).apply {
+                hint = hintStr
+                setText(initialValue)
+                setTextColor(Color.WHITE)
+                setHintTextColor(Color.parseColor("#6E6E7A"))
+                textSize = 16f
+                setSingleLine(true)
+                if (isNumeric) inputType = InputType.TYPE_CLASS_NUMBER
+                setPadding(44, 38, 44, 38)
+                background = GradientDrawable().apply {
+                    cornerRadius = 32f
+                    setColor(Color.parseColor("#1C1C24"))
+                    setStroke(2, Color.parseColor("#2E2E3A"))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    setMargins(0, 0, 0, 32)
+                }
+            }
+        }
+
+        val userIdInput = styleInputField("User ID", prefs.getString("user_id", "") ?: "", isNumeric = true)
+        val apiKeyInput = styleInputField("API Key", prefs.getString("api_key", "") ?: "")
+
+        val continueBtn = TextView(this).apply {
+            text = "Войти"
+            textSize = 17f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(0, 38, 0, 38)
+            background = GradientDrawable().apply {
+                cornerRadius = 32f
+                setColor(Color.parseColor("#FF2E63"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                setMargins(0, 16, 0, 24)
+            }
+            setOnClickListener {
+                val uid = userIdInput.text.toString().trim()
+                val key = apiKeyInput.text.toString().trim()
+                if (uid.isEmpty() || key.isEmpty()) {
+                    Toast.makeText(this@MainActivity, "Заполните User ID и API Key", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                prefs.edit()
+                    .putString("user_id", uid)
+                    .putString("api_key", key)
+                    .apply()
+
+                rootContainer.removeView(overlay)
+                authOverlay = null
+                posts.clear()
+                adapter.notifyDataSetChanged()
+                loadMorePosts()
+            }
+        }
+
+        val footerNote = TextView(this).apply {
+            text = "Ключи сохраняются только локально на вашем устройстве"
+            textSize = 12f
+            setTextColor(Color.parseColor("#6E6E7A"))
+            gravity = Gravity.CENTER
+        }
+
+        overlay.addView(logoText)
+        overlay.addView(subtitleText)
+        overlay.addView(userIdInput)
+        overlay.addView(apiKeyInput)
+        overlay.addView(continueBtn)
+        overlay.addView(footerNote)
+
+        if (!isInitialSetup) {
+            val closeBtn = TextView(this).apply {
+                text = "Закрыть"
+                textSize = 14f
+                setTextColor(Color.parseColor("#A0A0AB"))
+                gravity = Gravity.CENTER
+                setPadding(0, 36, 0, 0)
+                setOnClickListener {
+                    rootContainer.removeView(overlay)
+                    authOverlay = null
+                }
+            }
+            overlay.addView(closeBtn)
+        }
+
+        authOverlay = overlay
+        rootContainer.addView(overlay, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        ))
     }
 
     override fun onPause() {
@@ -197,57 +445,13 @@ class MainActivity : AppCompatActivity() {
         editor.apply()
     }
 
-    private fun showApiDialog() {
-        val prefs = getPrefs()
-        val layout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(50, 40, 50, 10)
-        }
-
-        val userIdInput = EditText(this).apply {
-            hint = "User ID (например: 1234567)"
-            setText(prefs.getString("user_id", ""))
-        }
-
-        val apiKeyInput = EditText(this).apply {
-            hint = "API Key"
-            setText(prefs.getString("api_key", ""))
-        }
-
-        val customTagsInput = EditText(this).apply {
-            hint = "Обязательные теги (необязательно, например: -ai_generated)"
-            setText(prefs.getString("base_tags", ""))
-        }
-
-        layout.addView(userIdInput)
-        layout.addView(apiKeyInput)
-        layout.addView(customTagsInput)
-
-        AlertDialog.Builder(this)
-            .setTitle("Настройки API")
-            .setMessage("Данные и история просмотров хранятся только локально на телефоне.")
-            .setView(layout)
-            .setCancelable(false)
-            .setPositiveButton("Сохранить и загрузить") { _, _ ->
-                prefs.edit()
-                    .putString("user_id", userIdInput.text.toString().trim())
-                    .putString("api_key", apiKeyInput.text.toString().trim())
-                    .putString("base_tags", customTagsInput.text.toString().trim())
-                    .apply()
-                posts.clear()
-                adapter.notifyDataSetChanged()
-                loadMorePosts()
-            }
-            .setNegativeButton("Отмена", null)
-            .show()
-    }
-
     private fun toggleLike(post: PostItem, position: Int, forceLike: Boolean) {
         if (position == RecyclerView.NO_POSITION) return
         if (forceLike && post.isLiked) return
 
         post.isLiked = if (forceLike) true else !post.isLiked
-        adapter.notifyItemChanged(position)
+        // Передаем payload "LIKE_UPDATE", чтобы не перерисовывать картинку и избежать мигания
+        adapter.notifyItemChanged(position, "LIKE_UPDATE")
 
         val delta = if (post.isLiked) 5 else -4
         updateTagWeights(post.tags, delta)
@@ -295,11 +499,78 @@ class MainActivity : AppCompatActivity() {
     private fun fetchBatchFromApi(
         userId: String,
         apiKey: String,
-        baseTags: String,
         targetTag: String?,
         negativeTags: List<String>,
-        maxTake: Int
+        maxTake: Int,
+        ignoreSeenHistory: Boolean = false
     ): List<PostItem> {
+        val allTags = mutableListOf<String>()
+        if (!targetTag.isNullOrBlank()) allTags.add(targetTag)
+        allTags.addAll(negativeTags)
+
+        val encodedTags = URLEncoder.encode(allTags.joinToString(" "), "UTF-8")
+        val pid = if (ignoreSeenHistory) Random.nextInt(0, 15) else if (targetTag != null) Random.nextInt(0, 25) else Random.nextInt(0, 60)
+
+        val urlString = "https://api.rule34.xxx/index.php?page=dapi&s=post&q=index&json=1&limit=25&pid=$pid&user_id=$userId&api_key=$apiKey&tags=$encodedTags"
+        val connection = (URL(urlString).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            setRequestProperty("User-Agent", "PickMeAndroidApp/1.0")
+            connectTimeout = 10000
+            readTimeout = 10000
+        }
+
+        val responseText = connection.inputStream.bufferedReader().use { it.readText() }
+        if (!responseText.trim().startsWith("[")) return emptyList()
+
+        val jsonArray = JSONArray(responseText)
+        val existingIds = posts.map { it.id }.toSet()
+        val candidates = mutableListOf<PostItem>()
+
+        for (i in 0 until jsonArray.length()) {
+            val obj = jsonArray.getJSONObject(i)
+            val id = obj.optLong("id")
+            val fileUrl = obj.optString("file_url")
+            val sampleUrl = obj.optString("sample_url").ifEmpty { fileUrl }
+            val tagsRaw = obj.optString("tags")
+            val owner = obj.optString("owner", "unknown")
+
+            val lower = fileUrl.lowercase()
+            val isImage = lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") || lower.endsWith(".gif")
+            val notSeen = ignoreSeenHistory || (id !in seenPostIds)
+
+            if (isImage && id !in existingIds && notSeen) {
+                candidates.add(
+                    PostItem(
+                        id = id,
+                        fileUrl = fileUrl,
+                        sampleUrl = sampleUrl,
+                        tags = tagsRaw.split(" ").filter { it.isNotBlank() },
+                        owner = owner
+                    )
+                )
+            }
+        }
+
+        candidates.shuffle()
+
+        val ownerCounter = mutableMapOf<String, Int>()
+        val diverseResult = mutableListOf<PostItem>()
+
+        for (item in candidates) {
+            val count = ownerCounter.getOrDefault(item.owner, 0)
+            if (count < 2 || ignoreSeenHistory) {
+                diverseResult.add(item)
+                ownerCounter[item.owner] = count + 1
+                if (diverseResult.size >= maxTake) break
+            }
+        }
+
+        return diverseResult
+    }
+
+    private fun loadMorePosts() {
+        val prefs = getPrefs()
+        vtem> {
         val allTags = mutableListOf<String>()
         if (baseTags.isNotBlank()) allTags.add(baseTags)
         if (!targetTag.isNullOrBlank()) allTags.add(targetTag)
