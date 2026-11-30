@@ -7,9 +7,12 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.text.TextUtils
+import android.view.GestureDetector
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.*
@@ -36,6 +39,7 @@ data class PostItem(
     val fileUrl: String,
     val sampleUrl: String,
     val tags: List<String>,
+    val owner: String,
     var isLiked: Boolean = false
 )
 
@@ -45,19 +49,27 @@ class MainActivity : AppCompatActivity() {
     private lateinit var adapter: FeedAdapter
     private lateinit var loaderView: ProgressBar
     private val posts = mutableListOf<PostItem>()
+    private val seenPostIds = mutableSetOf<Long>()
     private var isLoading = false
 
-    // Базовые служебные теги, которые не стоит учитывать в рекомендациях
-    private val ignoredTags = setOf(
-        "highres", "absurdres", "solo", "1girl", "1boy", "female", "male",
+    // Трекинг времени просмотра текущего поста
+    private var currentPosition = -1
+    private var postEnterTimeMs = 0L
+
+    // Общие системные/базовые теги, которые не описывают конкретный сюжет или стиль
+    private val genericTags = setOf(
+        "highres", "absurdres", "solo", "1girl", "1boy", "2girls", "female", "male",
         "looking_at_viewer", "simple_background", "white_background", "monochrome",
-        "comic", "english_text", "translated", "tagme", "animated", "sound"
+        "comic", "english_text", "translated", "tagme", "animated", "sound",
+        "blush", "open_mouth", "long_hair", "short_hair", "breasts", "large_breasts",
+        "nude", "completely_nude", "nipples", "pussy", "ass", "thighs", "navel"
     )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Настройка Coil с поддержкой GIF
+        loadSeenHistory()
+
         val imageLoader = ImageLoader.Builder(this)
             .components {
                 if (Build.VERSION.SDK_INT >= 28) {
@@ -80,7 +92,12 @@ class MainActivity : AppCompatActivity() {
         adapter = FeedAdapter(
             items = posts,
             imageLoader = imageLoader,
-            onLikeClick = { post, position -> toggleLike(post, position) },
+            onLikeClick = { post, position -> toggleLike(post, position, forceLike = false) },
+            onDoubleTapLike = { post, position ->
+                if (!post.isLiked) {
+                    toggleLike(post, position, forceLike = true)
+                }
+            },
             onSaveClick = { post -> saveImageToGallery(post) },
             onSettingsClick = { showApiDialog() }
         )
@@ -89,8 +106,14 @@ class MainActivity : AppCompatActivity() {
         viewPager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
             override fun onPageSelected(position: Int) {
                 super.onPageSelected(position)
-                // Подгружаем новую пачку, когда до конца осталось 4 картинки
-                if (position >= posts.size - 4 && !isLoading) {
+
+                // Фиксируем время, проведенное на предыдущем фото, перед переходом на новое
+                evaluatePreviousPostEngagement()
+
+                currentPosition = position
+                postEnterTimeMs = SystemClock.elapsedRealtime()
+
+                if (position >= posts.size - 5 && !isLoading) {
                     loadMorePosts()
                 }
             }
@@ -100,17 +123,15 @@ class MainActivity : AppCompatActivity() {
             visibility = View.GONE
         }
 
-        val loaderParams = FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            Gravity.CENTER
-        )
-
         root.addView(viewPager, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.MATCH_PARENT
         ))
-        root.addView(loaderView, loaderParams)
+        root.addView(loaderView, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.CENTER
+        ))
 
         setContentView(root)
 
@@ -122,7 +143,76 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onPause() {
+        super.onPause()
+        evaluatePreviousPostEngagement()
+        postEnterTimeMs = 0L
+        saveSeenHistory()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (currentPosition >= 0) {
+            postEnterTimeMs = SystemClock.elapsedRealtime()
+        }
+    }
+
     private fun getPrefs() = getSharedPreferences("pickme_prefs", Context.MODE_PRIVATE)
+
+    private fun loadSeenHistory() {
+        val raw = getPrefs().getString("seen_ids", "") ?: ""
+        if (raw.isNotEmpty()) {
+            raw.split(",").mapNotNull { it.toLongOrNull() }.forEach { seenPostIds.add(it) }
+        }
+    }
+
+    private fun saveSeenHistory() {
+        // Храним последние 1500 просмотренных ID, чтобы посты не повторялись
+        val recent = seenPostIds.toList().takeLast(1500).joinToString(",")
+        getPrefs().edit().putString("seen_ids", recent).apply()
+    }
+
+    // Оценка вовлеченности: долгий просмотр поднимает теги, быстрый пропуск — опускает
+    private fun evaluatePreviousPostEngagement() {
+        if (currentPosition !in posts.indices || postEnterTimeMs == 0L) return
+
+        val elapsedMs = SystemClock.elapsedRealtime() - postEnterTimeMs
+        val post = posts[currentPosition]
+        seenPostIds.add(post.id)
+
+        // Если пост лайкнули, баллы уже начислены при лайке
+        if (post.isLiked) return
+
+        val delta = when {
+            elapsedMs < 1500L -> -2   // Быстро пролистнул (< 1.5 сек) — понижаем приоритет этих тегов
+            elapsedMs in 4000L..9999L -> 1 // Задержался (4-10 сек) — легкий интерес
+            elapsedMs >= 10000L -> 2  // Долго рассматривал (> 10 сек) — явный интерес
+            else -> 0                 // Обычный беглый просмотр (1.5-4 сек) — нейтрально
+        }
+
+        if (delta != 0) {
+            updateTagWeights(post.tags, delta)
+        }
+    }
+
+    private fun updateTagWeights(tags: List<String>, delta: Int) {
+        val prefs = getPrefs()
+        val editor = prefs.edit()
+
+        // Берем только содержательные теги (исключаем слишком короткие и общие)
+        val meaningfulTags = tags.filter { it.length > 2 && it !in genericTags }
+        // Ограничиваем до 12 случайных тегов поста, чтобы один пост не перекашивал весь профиль
+        val targetTags = if (meaningfulTags.size > 12) meaningfulTags.shuffled().take(12) else meaningfulTags
+
+        for (tag in targetTags) {
+            val key = "tag_score_$tag"
+            val current = prefs.getInt(key, 0)
+            // Допускаем уход в небольшой минус (-10), чтобы нелюбимые теги подавлялись
+            val updated = (current + delta).coerceIn(-10, 40)
+            if (updated == 0) editor.remove(key) else editor.putInt(key, updated)
+        }
+        editor.apply()
+    }
 
     private fun showApiDialog() {
         val prefs = getPrefs()
@@ -152,7 +242,7 @@ class MainActivity : AppCompatActivity() {
 
         AlertDialog.Builder(this)
             .setTitle("Настройки API")
-            .setMessage("Данные сохраняются только локально на твоем телефоне.")
+            .setMessage("Данные и история просмотров хранятся только локально на телефоне.")
             .setView(layout)
             .setCancelable(false)
             .setPositiveButton("Сохранить и загрузить") { _, _ ->
@@ -169,53 +259,130 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun toggleLike(post: PostItem, position: Int) {
+    private fun toggleLike(post: PostItem, position: Int, forceLike: Boolean) {
         if (position == RecyclerView.NO_POSITION) return
-        post.isLiked = !post.isLiked
+        if (forceLike && post.isLiked) return
+
+        post.isLiked = if (forceLike) true else !post.isLiked
         adapter.notifyItemChanged(position)
 
-        val prefs = getPrefs()
-        val editor = prefs.edit()
-        val delta = if (post.isLiked) 2 else -1
-
-        for (tag in post.tags) {
-            if (tag.length > 2 && tag !in ignoredTags) {
-                val key = "tag_score_$tag"
-                val current = prefs.getInt(key, 0)
-                val updated = (current + delta).coerceAtLeast(0)
-                if (updated == 0) editor.remove(key) else editor.putInt(key, updated)
-            }
-        }
-        editor.apply()
-
-        if (post.isLiked) {
-            Toast.makeText(this, "Учтено в рекомендациях ❤️", Toast.LENGTH_SHORT).show()
-        }
+        val delta = if (post.isLiked) 5 else -4
+        updateTagWeights(post.tags, delta)
     }
 
-    private fun pickRecommendedTag(): String? {
+    // Выбираем до 3 разных любимых тегов для микса в одной пачке
+    private fun pickDiverseRecommendedTags(count: Int): List<String> {
         val all = getPrefs().all
-        val weightedTags = mutableListOf<Pair<String, Int>>()
+        val positiveTags = mutableListOf<Pair<String, Int>>()
 
         for ((key, value) in all) {
             if (key.startsWith("tag_score_") && value is Int && value > 0) {
-                val tag = key.removePrefix("tag_score_")
-                weightedTags.add(tag to value)
+                positiveTags.add(key.removePrefix("tag_score_") to value)
             }
         }
 
-        if (weightedTags.isEmpty()) return null
+        if (positiveTags.isEmpty()) return emptyList()
 
-        // С вероятностью 75% выбираем тег из понравившихся, 25% — исследование нового
-        if (Random.nextInt(100) >= 75) return null
+        val selected = mutableListOf<String>()
+        val pool = positiveTags.toMutableList()
 
-        val totalWeight = weightedTags.sumOf { it.second }
-        var randomPoint = Random.nextInt(totalWeight)
-        for ((tag, weight) in weightedTags) {
-            randomPoint -= weight
-            if (randomPoint < 0) return tag
+        repeat(count.coerceAtMost(pool.size)) {
+            val totalWeight = pool.sumOf { it.second }
+            if (totalWeight <= 0) return@repeat
+            var point = Random.nextInt(totalWeight)
+            val chosenIndex = pool.indexOfFirst { (_, weight) ->
+                point -= weight
+                point < 0
+            }.coerceAtLeast(0)
+
+            selected.add(pool[chosenIndex].first)
+            pool.removeAt(chosenIndex)
         }
-        return weightedTags.first().first
+        return selected
+    }
+
+    // Получаем теги с отрицательным весом, чтобы исключать их из выдачи
+    private fun getDislikedTags(limit: Int = 5): List<String> {
+        return getPrefs().all
+            .filter { it.key.startsWith("tag_score_") && (it.value as? Int ?: 0) <= -4 }
+            .entries
+            .sortedBy { it.value as Int }
+            .take(limit)
+            .map { "-${it.key.removePrefix("tag_score_")}" }
+    }
+
+    private fun fetchBatchFromApi(
+        userId: String,
+        apiKey: String,
+        baseTags: String,
+        targetTag: String?,
+        negativeTags: List<String>,
+        maxTake: Int
+    ): List<PostItem> {
+        val allTags = mutableListOf<String>()
+        if (baseTags.isNotBlank()) allTags.add(baseTags)
+        if (!targetTag.isNullOrBlank()) allTags.add(targetTag)
+        allTags.addAll(negativeTags)
+
+        val encodedTags = URLEncoder.encode(allTags.joinToString(" "), "UTF-8")
+        // Берем более широкий разброс страниц, чтобы не застревать на свежих дублях
+        val pid = if (targetTag != null) Random.nextInt(0, 25) else Random.nextInt(0, 60)
+
+        val urlString = "https://api.rule34.xxx/index.php?page=dapi&s=post&q=index&json=1&limit=25&pid=$pid&user_id=$userId&api_key=$apiKey&tags=$encodedTags"
+        val connection = (URL(urlString).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            setRequestProperty("User-Agent", "PickMeAndroidApp/1.0")
+            connectTimeout = 10000
+            readTimeout = 10000
+        }
+
+        val responseText = connection.inputStream.bufferedReader().use { it.readText() }
+        if (!responseText.trim().startsWith("[")) return emptyList()
+
+        val jsonArray = JSONArray(responseText)
+        val existingIds = posts.map { it.id }.toSet()
+        val candidates = mutableListOf<PostItem>()
+
+        for (i in 0 until jsonArray.length()) {
+            val obj = jsonArray.getJSONObject(i)
+            val id = obj.optLong("id")
+            val fileUrl = obj.optString("file_url")
+            val sampleUrl = obj.optString("sample_url").ifEmpty { fileUrl }
+            val tagsRaw = obj.optString("tags")
+            val owner = obj.optString("owner", "unknown")
+
+            val lower = fileUrl.lowercase()
+            val isImage = lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") || lower.endsWith(".gif")
+
+            if (isImage && id !in existingIds && id !in seenPostIds) {
+                candidates.add(
+                    PostItem(
+                        id = id,
+                        fileUrl = fileUrl,
+                        sampleUrl = sampleUrl,
+                        tags = tagsRaw.split(" ").filter { it.isNotBlank() },
+                        owner = owner
+                    )
+                )
+            }
+        }
+
+        candidates.shuffle()
+
+        // Фильтр разнообразия: не берем больше 2 постов одного автора/загрузчика в одну пачку
+        val ownerCounter = mutableMapOf<String, Int>()
+        val diverseResult = mutableListOf<PostItem>()
+
+        for (item in candidates) {
+            val count = ownerCounter.getOrDefault(item.owner, 0)
+            if (count < 2) {
+                diverseResult.add(item)
+                ownerCounter[item.owner] = count + 1
+                if (diverseResult.size >= maxTake) break
+            }
+        }
+
+        return diverseResult
     }
 
     private fun loadMorePosts() {
@@ -231,60 +398,39 @@ class MainActivity : AppCompatActivity() {
 
         lifecycleScope.launch(Dispatchers.IO) {
             try {
-                val recommendedTag = pickRecommendedTag()
-                val queryTags = listOfNotNull(
-                    baseTags.takeIf { it.isNotBlank() },
-                    recommendedTag
-                ).joinToString(" ")
+                val recommendedTags = pickDiverseRecommendedTags(3)
+                val negativeTags = getDislikedTags(5)
+                val mixedBatch = mutableListOf<PostItem>()
 
-                val encodedTags = URLEncoder.encode(queryTags, "UTF-8")
-                val pid = if (recommendedTag != null) Random.nextInt(0, 10) else Random.nextInt(0, 30)
-
-                val urlString = "https://api.rule34.xxx/index.php?page=dapi&s=post&q=index&json=1&limit=20&pid=$pid&user_id=$userId&api_key=$apiKey&tags=$encodedTags"
-                val connection = (URL(urlString).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    setRequestProperty("User-Agent", "PickMeAndroidApp/1.0")
-                    connectTimeout = 10000
-                    readTimeout = 10000
-                }
-
-                val responseText = connection.inputStream.bufferedReader().use { it.readText() }
-                val newItems = mutableListOf<PostItem>()
-
-                if (responseText.trim().startsWith("[")) {
-                    val jsonArray = JSONArray(responseText)
-                    val existingIds = posts.map { it.id }.toSet()
-
-                    for (i in 0 until jsonArray.length()) {
-                        val obj = jsonArray.getJSONObject(i)
-                        val id = obj.optLong("id")
-                        val fileUrl = obj.optString("file_url")
-                        val sampleUrl = obj.optString("sample_url").ifEmpty { fileUrl }
-                        val tagsRaw = obj.optString("tags")
-
-                        val lower = fileUrl.lowercase()
-                        if (id !in existingIds && (lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") || lower.endsWith(".gif"))) {
-                            newItems.add(
-                                PostItem(
-                                    id = id,
-                                    fileUrl = fileUrl,
-                                    sampleUrl = sampleUrl,
-                                    tags = tagsRaw.split(" ").filter { it.isNotBlank() }
-                                )
-                            )
-                        }
+                // 1. Подтягиваем по 4 поста по разным понравившимся тегам (для разнообразия тем)
+                for (tag in recommendedTags) {
+                    runCatching {
+                        fetchBatchFromApi(userId, apiKey, baseTags, tag, negativeTags, maxTake = 4)
+                    }.onSuccess { batch ->
+                        mixedBatch.addAll(batch)
                     }
                 }
 
-                newItems.shuffle()
+                // 2. Добиваем пачку случайными свежими постами из общей ленты (исследование нового)
+                val discoveryCount = if (recommendedTags.isEmpty()) 15 else 6
+                runCatching {
+                    fetchBatchFromApi(userId, apiKey, baseTags, null, negativeTags, maxTake = discoveryCount)
+                }.onSuccess { batch ->
+                    mixedBatch.addAll(batch)
+                }
+
+                // Убираем возможные пересечения между запросами и перемешиваем
+                val uniqueFinal = mixedBatch
+                    .distinctBy { it.id }
+                    .shuffled()
 
                 withContext(Dispatchers.Main) {
                     loaderView.visibility = View.GONE
                     isLoading = false
-                    if (newItems.isNotEmpty()) {
+                    if (uniqueFinal.isNotEmpty()) {
                         val startPos = posts.size
-                        posts.addAll(newItems)
-                        adapter.notifyItemRangeInserted(startPos, newItems.size)
+                        posts.addAll(uniqueFinal)
+                        adapter.notifyItemRangeInserted(startPos, uniqueFinal.size)
                     } else if (posts.isEmpty()) {
                         Toast.makeText(this@MainActivity, "Ничего не найдено. Проверь ключ или теги.", Toast.LENGTH_LONG).show()
                     }
@@ -353,6 +499,7 @@ class FeedAdapter(
     private val items: List<PostItem>,
     private val imageLoader: ImageLoader,
     private val onLikeClick: (PostItem, Int) -> Unit,
+    private val onDoubleTapLike: (PostItem, Int) -> Unit,
     private val onSaveClick: (PostItem) -> Unit,
     private val onSettingsClick: () -> Unit
 ) : RecyclerView.Adapter<FeedAdapter.PostViewHolder>() {
@@ -377,85 +524,4 @@ class FeedAdapter(
         }
 
         val imageView = ImageView(context).apply {
-            scaleType = ImageView.ScaleType.FIT_CENTER
-        }
-        container.addView(imageView, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT,
-            FrameLayout.LayoutParams.MATCH_PARENT
-        ))
-
-        val tagsText = TextView(context).apply {
-            setTextColor(Color.WHITE)
-            textSize = 13f
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END
-            setShadowLayer(4f, 1f, 1f, Color.BLACK)
-        }
-        val tagsParams = FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT,
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            Gravity.BOTTOM or Gravity.START
-        ).apply {
-            setMargins(36, 0, 180, 64)
-        }
-        container.addView(tagsText, tagsParams)
-
-        val rightPanel = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-        }
-
-        fun createCircleButton(iconText: String): TextView {
-            return TextView(context).apply {
-                text = iconText
-                textSize = 24f
-                gravity = Gravity.CENTER
-                setTextColor(Color.WHITE)
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(Color.parseColor("#66000000"))
-                }
-                layoutParams = LinearLayout.LayoutParams(130, 130).apply {
-                    setMargins(0, 16, 0, 16)
-                }
-            }
-        }
-
-        val likeBtn = createCircleButton("🤍")
-        val saveBtn = createCircleButton("⬇️")
-        val settingsBtn = createCircleButton("⚙️")
-
-        rightPanel.addView(likeBtn)
-        rightPanel.addView(saveBtn)
-        rightPanel.addView(settingsBtn)
-
-        val panelParams = FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            Gravity.BOTTOM or Gravity.END
-        ).apply {
-            setMargins(0, 0, 28, 72)
-        }
-        container.addView(rightPanel, panelParams)
-
-        return PostViewHolder(container, imageView, tagsText, likeBtn, saveBtn, settingsBtn)
-    }
-
-    override fun onBindViewHolder(holder: PostViewHolder, position: Int) {
-        val item = items[position]
-
-        val urlToLoad = if (item.fileUrl.endsWith(".gif", ignoreCase = true)) item.fileUrl else item.sampleUrl
-        holder.imageView.load(urlToLoad, imageLoader) {
-            crossfade(true)
-        }
-
-        holder.tagsText.text = item.tags.take(8).joinToString("  ") { "#$it" }
-        holder.likeBtn.text = if (item.isLiked) "❤️" else "🤍"
-
-        holder.likeBtn.setOnClickListener { onLikeClick(item, holder.adapterPosition) }
-        holder.saveBtn.setOnClickListener { onSaveClick(item) }
-        holder.settingsBtn.setOnClickListener { onSettingsClick() }
-    }
-
-    override fun getItemCount(): Int = items.size
-}
+            scaleType = ImageVie
