@@ -18,7 +18,9 @@ import androidx.viewpager2.widget.ViewPager2
 import coil.ImageLoader
 import coil.decode.GifDecoder
 import coil.decode.ImageDecoderDecoder
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -30,10 +32,16 @@ class MainActivity : AppCompatActivity() {
     private lateinit var adapter: FeedAdapter
     private lateinit var loaderView: ProgressBar
     private lateinit var activeSearchBadge: TextView
+    private lateinit var errorStateLayout: LinearLayout
+    private lateinit var errorTitleText: TextView
+    private lateinit var errorActionBtn: TextView
+    private lateinit var errorSettingsBtn: TextView
     private var authOverlay: LinearLayout? = null
 
     private val posts = mutableListOf<PostItem>()
     private var isLoading = false
+    private var loadJob: Job? = null
+    private var authJob: Job? = null
     private var currentSearchQuery: String = ""
     private var currentPosition = -1
     private var postEnterTimeMs = 0L
@@ -79,6 +87,7 @@ class MainActivity : AppCompatActivity() {
         })
 
         rootContainer.addView(viewPager, FrameLayout.LayoutParams(-1, -1))
+        setupErrorStateView()
         setupTopBar()
 
         loaderView = ProgressBar(this).apply { visibility = View.GONE }
@@ -92,6 +101,51 @@ class MainActivity : AppCompatActivity() {
         } else {
             loadMore()
         }
+    }
+
+    private fun setupErrorStateView() {
+        errorStateLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(64, 48, 64, 48)
+            visibility = View.GONE
+        }
+
+        errorTitleText = TextView(this).apply {
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, 32)
+        }
+
+        errorActionBtn = TextView(this).apply {
+            text = "Повторить"
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(56, 26, 56, 26)
+            background = GradientDrawable().apply {
+                cornerRadius = 32f
+                setColor(Color.parseColor("#FF2E63"))
+            }
+            setOnClickListener { loadMore() }
+        }
+
+        errorSettingsBtn = TextView(this).apply {
+            text = "Изменить User ID / API Key"
+            textSize = 14f
+            setTextColor(Color.parseColor("#A0A0AB"))
+            gravity = Gravity.CENTER
+            setPadding(32, 28, 32, 12)
+            visibility = View.GONE
+            setOnClickListener { showAuthScreen(isInitialSetup = false) }
+        }
+
+        errorStateLayout.addView(errorTitleText)
+        errorStateLayout.addView(errorActionBtn)
+        errorStateLayout.addView(errorSettingsBtn)
+        rootContainer.addView(errorStateLayout, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
     }
 
     private fun setupTopBar() {
@@ -112,6 +166,10 @@ class MainActivity : AppCompatActivity() {
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
             setShadowLayer(6f, 1f, 2f, Color.BLACK)
+            setPadding(0, 4, 24, 4)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { onLogoClick() }
         }
 
         activeSearchBadge = TextView(this).apply {
@@ -141,6 +199,16 @@ class MainActivity : AppCompatActivity() {
         topBar.addView(leftBox)
         topBar.addView(searchBtn)
         rootContainer.addView(topBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+    }
+
+    private fun onLogoClick() {
+        if (currentSearchQuery.isNotEmpty()) {
+            applySearch("")
+            Toast.makeText(this, "Поиск сброшен, обновляю ленту", Toast.LENGTH_SHORT).show()
+        } else {
+            resetAndReloadFeed()
+            Toast.makeText(this, "Обновляю ленту...", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun showSearchDialog() {
@@ -179,8 +247,15 @@ class MainActivity : AppCompatActivity() {
         } else {
             activeSearchBadge.visibility = View.GONE
         }
+        resetAndReloadFeed()
+    }
+
+    private fun resetAndReloadFeed() {
+        evaluateEngagement()
+        repo.saveSeenHistory()
         posts.clear()
         currentPosition = -1
+        postEnterTimeMs = 0L
         adapter.notifyDataSetChanged()
         loadMore()
     }
@@ -236,6 +311,14 @@ class MainActivity : AppCompatActivity() {
         val userIdInput = styleField("User ID", prefs.getString("user_id", "") ?: "", numeric = true)
         val apiKeyInput = styleField("API Key", prefs.getString("api_key", "") ?: "")
 
+        val authStatusText = TextView(this).apply {
+            textSize = 13f
+            setTextColor(Color.parseColor("#FF5252"))
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            setPadding(0, 0, 0, 20)
+        }
+
         val continueBtn = TextView(this).apply {
             text = "Войти"
             textSize = 17f
@@ -248,19 +331,42 @@ class MainActivity : AppCompatActivity() {
                 setColor(Color.parseColor("#FF2E63"))
             }
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, 16, 0, 24) }
-            setOnClickListener {
-                val uid = userIdInput.text.toString().trim()
-                val key = apiKeyInput.text.toString().trim()
-                if (uid.isEmpty() || key.isEmpty()) {
-                    Toast.makeText(this@MainActivity, "Заполните User ID и API Key", Toast.LENGTH_SHORT).show()
-                    return@setOnClickListener
+        }
+
+        continueBtn.setOnClickListener {
+            if (authJob?.isActive == true) return@setOnClickListener
+
+            val uid = userIdInput.text.toString().trim()
+            val key = apiKeyInput.text.toString().trim()
+            if (uid.isEmpty() || key.isEmpty()) {
+                authStatusText.text = "Заполните User ID и API Key"
+                authStatusText.visibility = View.VISIBLE
+                return@setOnClickListener
+            }
+
+            authStatusText.visibility = View.GONE
+            continueBtn.text = "Проверка..."
+            continueBtn.alpha = 0.7f
+
+            authJob = lifecycleScope.launch(Dispatchers.IO) {
+                try {
+                    repo.verifyCredentials(uid, key)
+                    withContext(Dispatchers.Main) {
+                        prefs.edit().putString("user_id", uid).putString("api_key", key).apply()
+                        rootContainer.removeView(overlay)
+                        authOverlay = null
+                        resetAndReloadFeed()
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    withContext(Dispatchers.Main) {
+                        continueBtn.text = "Войти"
+                        continueBtn.alpha = 1f
+                        authStatusText.text = formatErrorMessage(e)
+                        authStatusText.visibility = View.VISIBLE
+                    }
                 }
-                prefs.edit().putString("user_id", uid).putString("api_key", key).apply()
-                rootContainer.removeView(overlay)
-                authOverlay = null
-                posts.clear()
-                adapter.notifyDataSetChanged()
-                loadMore()
             }
         }
 
@@ -275,6 +381,7 @@ class MainActivity : AppCompatActivity() {
         overlay.addView(subtitleText)
         overlay.addView(userIdInput)
         overlay.addView(apiKeyInput)
+        overlay.addView(authStatusText)
         overlay.addView(continueBtn)
         overlay.addView(footerNote)
 
@@ -286,6 +393,7 @@ class MainActivity : AppCompatActivity() {
                 gravity = Gravity.CENTER
                 setPadding(0, 36, 0, 0)
                 setOnClickListener {
+                    authJob?.cancel()
                     rootContainer.removeView(overlay)
                     authOverlay = null
                 }
@@ -333,16 +441,27 @@ class MainActivity : AppCompatActivity() {
         repo.updateTagWeights(post.tags, if (post.isLiked) 5 else -4)
     }
 
+    private fun formatErrorMessage(e: Throwable): String {
+        return when (e) {
+            is AuthException -> e.message ?: "Неверный User ID или API Key"
+            is NetworkException -> e.message ?: "Нет подключения к интернету"
+            is ApiException -> e.message ?: "Ошибка сервера"
+            else -> "Ошибка: ${e.message ?: "неизвестная ошибка"}"
+        }
+    }
+
     private fun loadMore() {
         val prefs = repo.getPrefs()
         val userId = prefs.getString("user_id", "") ?: ""
         val apiKey = prefs.getString("api_key", "") ?: ""
         if (userId.isEmpty() || apiKey.isEmpty()) return
 
+        loadJob?.cancel()
         isLoading = true
+        errorStateLayout.visibility = View.GONE
         if (posts.isEmpty()) loaderView.visibility = View.VISIBLE
 
-        lifecycleScope.launch(Dispatchers.IO) {
+        loadJob = lifecycleScope.launch(Dispatchers.IO) {
             try {
                 val existingIds = posts.map { it.id }.toSet()
                 val newItems = repo.loadPosts(userId, apiKey, currentSearchQuery, existingIds)
@@ -354,14 +473,27 @@ class MainActivity : AppCompatActivity() {
                         posts.addAll(newItems)
                         adapter.notifyItemRangeInserted(start, newItems.size)
                     } else if (posts.isEmpty()) {
-                        Toast.makeText(this@MainActivity, "Ничего не найдено", Toast.LENGTH_LONG).show()
+                        errorTitleText.text = "Ничего не найдено"
+                        errorActionBtn.text = "Обновить"
+                        errorSettingsBtn.visibility = View.GONE
+                        errorStateLayout.visibility = View.VISIBLE
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
                     loaderView.visibility = View.GONE
                     isLoading = false
-                    Toast.makeText(this@MainActivity, "Ошибка: ${e.message}", Toast.LENGTH_SHORT).show()
+                    val message = formatErrorMessage(e)
+                    if (posts.isEmpty()) {
+                        errorTitleText.text = message
+                        errorActionBtn.text = "Повторить"
+                        errorSettingsBtn.visibility = if (e is AuthException) View.VISIBLE else View.GONE
+                        errorStateLayout.visibility = View.VISIBLE
+                    } else {
+                        Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
+                    }
                 }
             }
         }
@@ -377,7 +509,7 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
-                    Toast.makeText(this@MainActivity, "Ошибка: ${e.message}", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@MainActivity, formatErrorMessage(e), Toast.LENGTH_LONG).show()
                 }
             }
         }

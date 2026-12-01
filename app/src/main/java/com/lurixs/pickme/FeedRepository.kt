@@ -6,10 +6,21 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.net.ConnectException
 import java.net.HttpURLConnection
+import java.net.NoRouteToHostException
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.URLEncoder
+import java.net.UnknownHostException
+import javax.net.ssl.SSLException
 import kotlin.random.Random
+
+class AuthException(message: String) : Exception(message)
+class NetworkException(message: String, cause: Throwable? = null) : Exception(message, cause)
+class ApiException(message: String) : Exception(message)
 
 data class PostItem(
     val id: Long,
@@ -97,6 +108,14 @@ class FeedRepository(private val context: Context) {
             .map { "-${it.key.removePrefix("tag_score_")}" }
     }
 
+    fun verifyCredentials(userId: String, apiKey: String) {
+        val encodedUser = URLEncoder.encode(userId, "UTF-8")
+        val encodedKey = URLEncoder.encode(apiKey, "UTF-8")
+        val urlString =
+            "https://api.rule34.xxx/index.php?page=dapi&s=post&q=index&json=1&limit=1&user_id=$encodedUser&api_key=$encodedKey"
+        executeApiRequest(urlString)
+    }
+
     fun loadPosts(
         userId: String,
         apiKey: String,
@@ -106,23 +125,43 @@ class FeedRepository(private val context: Context) {
         val mixedBatch = mutableListOf<PostItem>()
 
         if (searchQuery.isNotEmpty()) {
-            runCatching {
+            mixedBatch.addAll(
                 fetchBatch(userId, apiKey, searchQuery, emptyList(), existingIds, maxTake = 15, ignoreSeen = true)
-            }.onSuccess { mixedBatch.addAll(it) }
+            )
         } else {
             val recommendedTags = pickDiverseRecommendedTags(3)
             val negativeTags = getDislikedTags(5)
+            var successCount = 0
+            var lastFailure: Throwable? = null
 
             for (tag in recommendedTags) {
-                runCatching {
-                    fetchBatch(userId, apiKey, tag, negativeTags, existingIds, maxTake = 4, ignoreSeen = false)
-                }.onSuccess { mixedBatch.addAll(it) }
+                try {
+                    mixedBatch.addAll(
+                        fetchBatch(userId, apiKey, tag, negativeTags, existingIds, maxTake = 4, ignoreSeen = false)
+                    )
+                    successCount++
+                } catch (e: AuthException) {
+                    throw e
+                } catch (e: Exception) {
+                    lastFailure = e
+                }
             }
 
             val discoveryCount = if (recommendedTags.isEmpty()) 15 else 6
-            runCatching {
-                fetchBatch(userId, apiKey, null, negativeTags, existingIds, maxTake = discoveryCount, ignoreSeen = false)
-            }.onSuccess { mixedBatch.addAll(it) }
+            try {
+                mixedBatch.addAll(
+                    fetchBatch(userId, apiKey, null, negativeTags, existingIds, maxTake = discoveryCount, ignoreSeen = false)
+                )
+                successCount++
+            } catch (e: AuthException) {
+                throw e
+            } catch (e: Exception) {
+                lastFailure = e
+            }
+
+            if ((successCount == 0 || mixedBatch.isEmpty()) && lastFailure != null) {
+                throw lastFailure
+            }
         }
 
         return mixedBatch.distinctBy { it.id }.shuffled()
@@ -141,19 +180,15 @@ class FeedRepository(private val context: Context) {
         if (!targetTag.isNullOrBlank()) allTags.add(targetTag)
         allTags.addAll(negativeTags)
 
+        val encodedUser = URLEncoder.encode(userId, "UTF-8")
+        val encodedKey = URLEncoder.encode(apiKey, "UTF-8")
         val encodedTags = URLEncoder.encode(allTags.joinToString(" "), "UTF-8")
         val pid = if (ignoreSeen) Random.nextInt(0, 15) else if (targetTag != null) Random.nextInt(0, 25) else Random.nextInt(0, 60)
 
-        val urlString = "https://api.rule34.xxx/index.php?page=dapi&s=post&q=index&json=1&limit=25&pid=$pid&user_id=$userId&api_key=$apiKey&tags=$encodedTags"
-        val connection = (URL(urlString).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            setRequestProperty("User-Agent", "PickMeAndroidApp/1.0")
-            connectTimeout = 10000
-            readTimeout = 10000
-        }
-
-        val responseText = connection.inputStream.bufferedReader().use { it.readText() }
-        if (!responseText.trim().startsWith("[")) return emptyList()
+        val urlString =
+            "https://api.rule34.xxx/index.php?page=dapi&s=post&q=index&json=1&limit=25&pid=$pid&user_id=$encodedUser&api_key=$encodedKey&tags=$encodedTags"
+        val responseText = executeApiRequest(urlString)
+        if (responseText.isEmpty()) return emptyList()
 
         val jsonArray = JSONArray(responseText)
         val candidates = mutableListOf<PostItem>()
@@ -166,7 +201,7 @@ class FeedRepository(private val context: Context) {
             val tagsRaw = obj.optString("tags")
             val owner = obj.optString("owner", "unknown")
 
-            val lower = fileUrl.lowercase()
+            val lower = fileUrl.substringBefore('?').lowercase()
             val isImage = lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") || lower.endsWith(".gif")
             val notSeen = ignoreSeen || (id !in seenPostIds)
 
@@ -199,39 +234,143 @@ class FeedRepository(private val context: Context) {
         return diverseResult
     }
 
-    fun saveImageToGallery(post: PostItem) {
-        val url = URL(post.fileUrl)
-        val connection = url.openConnection() as HttpURLConnection
-        connection.setRequestProperty("User-Agent", "PickMeAndroidApp/1.0")
-        val inputStream = connection.inputStream
-
-        val ext = post.fileUrl.substringAfterLast('.', "jpg").lowercase()
-        val mimeType = when (ext) {
-            "png" -> "image/png"
-            "gif" -> "image/gif"
-            else -> "image/jpeg"
+    private fun executeApiRequest(urlString: String): String {
+        val connection = (URL(urlString).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            setRequestProperty("User-Agent", "PickMeAndroidApp/1.0")
+            connectTimeout = 10000
+            readTimeout = 10000
         }
 
-        val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, "PickMe_${post.id}.$ext")
-            put(MediaStore.Images.Media.MIME_TYPE, mimeType)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/PickMe")
-                put(MediaStore.Images.Media.IS_PENDING, 1)
+        return try {
+            val code = connection.responseCode
+            val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+            val body = stream?.bufferedReader()?.use { it.readText() } ?: ""
+            val trimmed = body.trim()
+
+            if (code == HttpURLConnection.HTTP_UNAUTHORIZED || code == HttpURLConnection.HTTP_FORBIDDEN) {
+                throw AuthException("Неверный User ID или API Key")
             }
+
+            if (trimmed.startsWith("{")) {
+                val obj = runCatching { JSONObject(trimmed) }.getOrNull()
+                val msg = obj?.optString("message").orEmpty()
+                    .ifEmpty { obj?.optString("error").orEmpty() }
+                    .ifEmpty { obj?.optString("reason").orEmpty() }
+                if (looksLikeAuthError(msg) || looksLikeAuthError(trimmed)) {
+                    throw AuthException("Неверный User ID или API Key")
+                }
+                if (code !in 200..299 || obj?.optBoolean("success", true) == false) {
+                    throw ApiException(msg.ifEmpty { "Ошибка сервера (HTTP $code)" })
+                }
+            }
+
+            if (code !in 200..299) {
+                if (looksLikeAuthError(trimmed)) {
+                    throw AuthException("Неверный User ID или API Key")
+                }
+                throw ApiException("Ошибка сервера (HTTP $code)")
+            }
+
+            if (trimmed.isEmpty()) return ""
+            if (trimmed.startsWith("[")) return trimmed
+
+            if (looksLikeAuthError(trimmed)) {
+                throw AuthException("Неверный User ID или API Key")
+            }
+
+            throw ApiException("Ошибка ответа API")
+        } catch (e: AuthException) {
+            throw e
+        } catch (e: ApiException) {
+            throw e
+        } catch (e: SocketTimeoutException) {
+            throw NetworkException("Превышено время ожидания сервера", e)
+        } catch (e: UnknownHostException) {
+            throw NetworkException("Нет подключения к интернету", e)
+        } catch (e: ConnectException) {
+            throw NetworkException("Нет подключения к интернету", e)
+        } catch (e: NoRouteToHostException) {
+            throw NetworkException("Нет подключения к интернету", e)
+        } catch (e: SSLException) {
+            throw NetworkException("Ошибка защищённого соединения", e)
+        } catch (e: IOException) {
+            throw NetworkException("Ошибка сети: проверьте интернет", e)
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun looksLikeAuthError(text: String): Boolean {
+        val lower = text.lowercase()
+        return lower.contains("missing authentication") ||
+            lower.contains("authentication") ||
+            lower.contains("unauthorized") ||
+            lower.contains("invalid api") ||
+            lower.contains("api_key") ||
+            lower.contains("api key") ||
+            lower.contains("user_id") ||
+            lower.contains("user id") ||
+            lower.contains("access denied") ||
+            lower.contains("forbidden") ||
+            lower.contains("credential")
+    }
+
+    fun saveImageToGallery(post: PostItem) {
+        val connection = (URL(post.fileUrl).openConnection() as HttpURLConnection).apply {
+            setRequestProperty("User-Agent", "PickMeAndroidApp/1.0")
+            connectTimeout = 15000
+            readTimeout = 15000
         }
 
-        val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-            ?: throw Exception("Не удалось создать файл")
+        try {
+            val code = connection.responseCode
+            if (code !in 200..299) {
+                throw ApiException("Не удалось скачать файл (HTTP $code)")
+            }
 
-        context.contentResolver.openOutputStream(uri)?.use { out ->
-            inputStream.copyTo(out)
-        }
+            val ext = post.fileUrl.substringBefore('?').substringAfterLast('.', "jpg").lowercase()
+            val mimeType = when (ext) {
+                "png" -> "image/png"
+                "gif" -> "image/gif"
+                else -> "image/jpeg"
+            }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            values.clear()
-            values.put(MediaStore.Images.Media.IS_PENDING, 0)
-            context.contentResolver.update(uri, values, null, null)
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, "PickMe_${post.id}.$ext")
+                put(MediaStore.Images.Media.MIME_TYPE, mimeType)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/PickMe")
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                }
+            }
+
+            val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: throw Exception("Не удалось создать файл")
+
+            connection.inputStream.use { input ->
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    input.copyTo(out)
+                } ?: throw Exception("Не удалось открыть файл для записи")
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                context.contentResolver.update(uri, values, null, null)
+            }
+        } catch (e: ApiException) {
+            throw e
+        } catch (e: SocketTimeoutException) {
+            throw NetworkException("Превышено время ожидания при скачивании", e)
+        } catch (e: UnknownHostException) {
+            throw NetworkException("Нет подключения к интернету", e)
+        } catch (e: ConnectException) {
+            throw NetworkException("Нет подключения к интернету", e)
+        } catch (e: IOException) {
+            throw NetworkException("Ошибка сети при скачивании", e)
+        } finally {
+            connection.disconnect()
         }
     }
 }
