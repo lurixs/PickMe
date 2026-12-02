@@ -10,6 +10,7 @@ import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.*
 import androidx.activity.OnBackPressedCallback
@@ -26,42 +27,57 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var repo: FeedRepository
+    private lateinit var imageLoader: ImageLoader
     private lateinit var outerRoot: FrameLayout
     private lateinit var mainPager: ViewPager2
+
     private lateinit var feedViewPager: ViewPager2
-    private lateinit var adapter: FeedAdapter
-    private lateinit var loaderView: ProgressBar
-    private lateinit var activeSearchBadge: TextView
-    private lateinit var errorStateLayout: LinearLayout
-    private lateinit var errorTitleText: TextView
-    private lateinit var errorActionBtn: TextView
-    private lateinit var errorSettingsBtn: TextView
+    private lateinit var feedAdapter: FeedAdapter
+    private lateinit var feedLoaderView: ProgressBar
+    private lateinit var feedErrorViews: FeedErrorViews
 
     private lateinit var searchInput: EditText
+    private lateinit var searchClearBtn: TextView
+    private lateinit var searchHistoryScroll: ScrollView
     private lateinit var recentSearchContainer: LinearLayout
     private lateinit var clearHistoryBtn: TextView
+    private lateinit var searchResultsContainer: FrameLayout
+    private lateinit var searchViewPager: ViewPager2
+    private lateinit var searchAdapter: FeedAdapter
+    private lateinit var searchLoaderView: ProgressBar
+    private lateinit var searchErrorViews: FeedErrorViews
 
     private lateinit var accountUserIdInput: EditText
     private lateinit var accountApiKeyInput: EditText
     private lateinit var accountStatusText: TextView
     private lateinit var accountSaveBtn: TextView
 
-    private val navButtons = mutableListOf<LinearLayout>()
     private val navIcons = mutableListOf<TextView>()
     private val navLabels = mutableListOf<TextView>()
     private var authOverlay: LinearLayout? = null
 
-    private val posts = mutableListOf<PostItem>()
-    private var isLoading = false
-    private var loadJob: Job? = null
+    private val feedPosts = mutableListOf<PostItem>()
+    private val searchPosts = mutableListOf<PostItem>()
+    private var isFeedLoading = false
+    private var isSearchLoading = false
+    private var feedLoadJob: Job? = null
+    private var searchLoadJob: Job? = null
     private var authJob: Job? = null
     private var currentSearchQuery: String = ""
     private var currentPosition = -1
     private var postEnterTimeMs = 0L
+
+    private data class FeedErrorViews(
+        val container: LinearLayout,
+        val titleText: TextView,
+        val actionBtn: TextView,
+        val settingsBtn: TextView
+    )
 
     private class MainPagerAdapter(private val pages: List<View>) :
         RecyclerView.Adapter<MainPagerAdapter.PageViewHolder>() {
@@ -90,6 +106,13 @@ class MainActivity : AppCompatActivity() {
         repo = FeedRepository(this)
         repo.loadSeenHistory()
         repo.applyDailyDecay()
+
+        imageLoader = ImageLoader.Builder(this)
+            .components {
+                if (Build.VERSION.SDK_INT >= 28) add(ImageDecoderDecoder.Factory())
+                else add(GifDecoder.Factory())
+            }
+            .build()
 
         outerRoot = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#0D0D10"))
@@ -139,7 +162,9 @@ class MainActivity : AppCompatActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (authOverlay != null) return
-                if (mainPager.currentItem != 1) {
+                if (mainPager.currentItem == 0 && currentSearchQuery.isNotEmpty()) {
+                    clearSearch()
+                } else if (mainPager.currentItem != 1) {
                     mainPager.setCurrentItem(1, true)
                 } else {
                     isEnabled = false
@@ -152,8 +177,69 @@ class MainActivity : AppCompatActivity() {
         if (prefs.getString("api_key", "").isNullOrEmpty() || prefs.getString("user_id", "").isNullOrEmpty()) {
             showInitialAuthOverlay()
         } else {
-            loadMore()
+            loadMoreFeed()
         }
+    }
+
+    private fun createFeedAdapter(
+        items: MutableList<PostItem>,
+        adapterProvider: () -> FeedAdapter
+    ): FeedAdapter {
+        return FeedAdapter(
+            items = items,
+            imageLoader = imageLoader,
+            onLikeClick = { post, pos -> toggleLike(adapterProvider(), post, pos, forceLike = false) },
+            onDoubleTapLike = { post, pos -> if (!post.isLiked) toggleLike(adapterProvider(), post, pos, forceLike = true) },
+            onDislikeClick = { post, pos -> toggleDislike(adapterProvider(), post, pos) },
+            onSaveClick = { post -> downloadPost(post) }
+        )
+    }
+
+    private fun createErrorViews(parent: FrameLayout, onRetry: () -> Unit): FeedErrorViews {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(64, 48, 64, 48)
+            visibility = View.GONE
+        }
+
+        val titleText = TextView(this).apply {
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, 32)
+        }
+
+        val actionBtn = TextView(this).apply {
+            text = "Повторить"
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(56, 26, 56, 26)
+            background = GradientDrawable().apply {
+                cornerRadius = 32f
+                setColor(Color.parseColor("#FF2E63"))
+            }
+            setOnClickListener { onRetry() }
+        }
+
+        val settingsBtn = TextView(this).apply {
+            text = "Изменить User ID / API Key"
+            textSize = 14f
+            setTextColor(Color.parseColor("#A0A0AB"))
+            gravity = Gravity.CENTER
+            setPadding(32, 28, 32, 12)
+            visibility = View.GONE
+            setOnClickListener { navigateToTab(2) }
+        }
+
+        container.addView(titleText)
+        container.addView(actionBtn)
+        container.addView(settingsBtn)
+        parent.addView(container, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+
+        return FeedErrorViews(container, titleText, actionBtn, settingsBtn)
     }
 
     private fun buildFeedPage(): FrameLayout {
@@ -161,27 +247,13 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Color.BLACK)
         }
 
-        val imageLoader = ImageLoader.Builder(this)
-            .components {
-                if (Build.VERSION.SDK_INT >= 28) add(ImageDecoderDecoder.Factory())
-                else add(GifDecoder.Factory())
-            }
-            .build()
-
         feedViewPager = ViewPager2(this).apply {
             orientation = ViewPager2.ORIENTATION_VERTICAL
             offscreenPageLimit = 2
         }
 
-        adapter = FeedAdapter(
-            items = posts,
-            imageLoader = imageLoader,
-            onLikeClick = { post, pos -> toggleLike(post, pos, forceLike = false) },
-            onDoubleTapLike = { post, pos -> if (!post.isLiked) toggleLike(post, pos, forceLike = true) },
-            onDislikeClick = { post, pos -> toggleDislike(post, pos) },
-            onSaveClick = { post -> downloadPost(post) }
-        )
-        feedViewPager.adapter = adapter
+        feedAdapter = createFeedAdapter(feedPosts) { feedAdapter }
+        feedViewPager.adapter = feedAdapter
 
         feedViewPager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
             override fun onPageSelected(position: Int) {
@@ -189,37 +261,103 @@ class MainActivity : AppCompatActivity() {
                 evaluateEngagement()
                 currentPosition = position
                 postEnterTimeMs = SystemClock.elapsedRealtime()
-                if (position >= posts.size - 5 && !isLoading) loadMore()
+                if (position >= feedPosts.size - 5 && !isFeedLoading) loadMoreFeed()
             }
         })
 
         feedContainer.addView(feedViewPager, FrameLayout.LayoutParams(-1, -1))
-        setupErrorStateView(feedContainer)
+        feedErrorViews = createErrorViews(feedContainer) { loadMoreFeed() }
         setupTopBar(feedContainer)
 
-        loaderView = ProgressBar(this).apply { visibility = View.GONE }
-        feedContainer.addView(loaderView, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+        feedLoaderView = ProgressBar(this).apply { visibility = View.GONE }
+        feedContainer.addView(feedLoaderView, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
 
         return feedContainer
     }
 
-    private fun buildSearchPage(): ScrollView {
-        val scroll = ScrollView(this).apply {
+    private fun buildSearchPage(): LinearLayout {
+        val pageRoot = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0D0D10"))
+        }
+
+        val searchTopBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#121218"))
+            setPadding(32, 56, 32, 20)
+        }
+
+        searchInput = EditText(this).apply {
+            hint = "Теги (например: solo -ai_generated)"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#6E6E7A"))
+            textSize = 15f
+            setSingleLine(true)
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            setPadding(32, 24, 32, 24)
+            background = GradientDrawable().apply {
+                cornerRadius = 24f
+                setColor(Color.parseColor("#1C1C24"))
+                setStroke(2, Color.parseColor("#2E2E3A"))
+            }
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(0, 0, 14, 0) }
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_SEARCH) {
+                    submitSearchFromInput()
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+
+        val searchGoBtn = TextView(this).apply {
+            text = "Найти"
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(30, 24, 30, 24)
+            background = GradientDrawable().apply {
+                cornerRadius = 24f
+                setColor(Color.parseColor("#FF2E63"))
+            }
+            setOnClickListener { submitSearchFromInput() }
+        }
+
+        searchClearBtn = TextView(this).apply {
+            text = "✕"
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(24, 20, 24, 20)
+            visibility = View.GONE
+            background = GradientDrawable().apply {
+                cornerRadius = 24f
+                setColor(Color.parseColor("#1C1C24"))
+                setStroke(2, Color.parseColor("#2E2E3A"))
+            }
+            layoutParams = LinearLayout.LayoutParams(-2, -2).apply { setMargins(12, 0, 0, 0) }
+            setOnClickListener { clearSearch() }
+        }
+
+        searchTopBar.addView(searchInput)
+        searchTopBar.addView(searchGoBtn)
+        searchTopBar.addView(searchClearBtn)
+
+        val searchBody = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
+        }
+
+        searchHistoryScroll = ScrollView(this).apply {
             setBackgroundColor(Color.parseColor("#0D0D10"))
             isFillViewport = true
         }
 
-        val root = LinearLayout(this).apply {
+        val historyRoot = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(56, 96, 56, 48)
-        }
-
-        val title = TextView(this).apply {
-            text = "Поиск по тегам"
-            textSize = 26f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE)
-            setPadding(0, 0, 0, 12)
+            setPadding(48, 32, 48, 48)
         }
 
         val hint = TextView(this).apply {
@@ -228,69 +366,6 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.parseColor("#9A9AA6"))
             setPadding(0, 0, 0, 32)
         }
-
-        searchInput = EditText(this).apply {
-            this.hint = "Введите теги..."
-            setText(currentSearchQuery)
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.parseColor("#6E6E7A"))
-            textSize = 16f
-            setSingleLine(true)
-            setPadding(40, 34, 40, 34)
-            background = GradientDrawable().apply {
-                cornerRadius = 28f
-                setColor(Color.parseColor("#1C1C24"))
-                setStroke(2, Color.parseColor("#2E2E3A"))
-            }
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, 0, 0, 24) }
-        }
-
-        val buttonsRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, 0, 0, 40) }
-        }
-
-        val searchBtn = TextView(this).apply {
-            text = "Найти"
-            textSize = 16f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            setPadding(0, 32, 0, 32)
-            background = GradientDrawable().apply {
-                cornerRadius = 28f
-                setColor(Color.parseColor("#FF2E63"))
-            }
-            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(0, 0, 16, 0) }
-            setOnClickListener {
-                val query = searchInput.text.toString().trim()
-                hideKeyboard()
-                applySearch(query)
-                mainPager.setCurrentItem(1, true)
-            }
-        }
-
-        val resetBtn = TextView(this).apply {
-            text = "Сбросить"
-            textSize = 15f
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            setPadding(36, 32, 36, 32)
-            background = GradientDrawable().apply {
-                cornerRadius = 28f
-                setColor(Color.parseColor("#1C1C24"))
-                setStroke(2, Color.parseColor("#2E2E3A"))
-            }
-            setOnClickListener {
-                searchInput.setText("")
-                hideKeyboard()
-                applySearch("")
-                mainPager.setCurrentItem(1, true)
-            }
-        }
-
-        buttonsRow.addView(searchBtn)
-        buttonsRow.addView(resetBtn)
 
         val recentHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -324,16 +399,84 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
         }
 
-        root.addView(title)
-        root.addView(hint)
-        root.addView(searchInput)
-        root.addView(buttonsRow)
-        root.addView(recentHeader)
-        root.addView(recentSearchContainer)
-        scroll.addView(root)
+        historyRoot.addView(hint)
+        historyRoot.addView(recentHeader)
+        historyRoot.addView(recentSearchContainer)
+        searchHistoryScroll.addView(historyRoot)
+
+        searchResultsContainer = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            visibility = View.GONE
+        }
+
+        searchViewPager = ViewPager2(this).apply {
+            orientation = ViewPager2.ORIENTATION_VERTICAL
+            offscreenPageLimit = 2
+        }
+
+        searchAdapter = createFeedAdapter(searchPosts) { searchAdapter }
+        searchViewPager.adapter = searchAdapter
+
+        searchViewPager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
+            override fun onPageSelected(position: Int) {
+                super.onPageSelected(position)
+                if (position >= searchPosts.size - 5 && !isSearchLoading && currentSearchQuery.isNotEmpty()) {
+                    loadMoreSearch()
+                }
+            }
+        })
+
+        searchResultsContainer.addView(searchViewPager, FrameLayout.LayoutParams(-1, -1))
+        searchErrorViews = createErrorViews(searchResultsContainer) { loadMoreSearch() }
+
+        searchLoaderView = ProgressBar(this).apply { visibility = View.GONE }
+        searchResultsContainer.addView(searchLoaderView, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+
+        searchBody.addView(searchHistoryScroll, FrameLayout.LayoutParams(-1, -1))
+        searchBody.addView(searchResultsContainer, FrameLayout.LayoutParams(-1, -1))
+
+        pageRoot.addView(searchTopBar, LinearLayout.LayoutParams(-1, -2))
+        pageRoot.addView(searchBody)
 
         refreshSearchHistoryUi()
-        return scroll
+        return pageRoot
+    }
+
+    private fun submitSearchFromInput() {
+        val query = searchInput.text.toString().trim()
+        hideKeyboard()
+        if (query.isEmpty()) {
+            clearSearch()
+        } else {
+            startSearch(query)
+        }
+    }
+
+    private fun startSearch(query: String) {
+        currentSearchQuery = query
+        searchClearBtn.visibility = View.VISIBLE
+        searchHistoryScroll.visibility = View.GONE
+        searchResultsContainer.visibility = View.VISIBLE
+
+        searchLoadJob?.cancel()
+        searchPosts.clear()
+        searchAdapter.notifyDataSetChanged()
+        loadMoreSearch()
+    }
+
+    private fun clearSearch() {
+        searchLoadJob?.cancel()
+        isSearchLoading = false
+        currentSearchQuery = ""
+        searchInput.setText("")
+        searchClearBtn.visibility = View.GONE
+        searchLoaderView.visibility = View.GONE
+        searchErrorViews.container.visibility = View.GONE
+        searchPosts.clear()
+        searchAdapter.notifyDataSetChanged()
+        searchResultsContainer.visibility = View.GONE
+        searchHistoryScroll.visibility = View.VISIBLE
+        hideKeyboard()
     }
 
     private fun refreshSearchHistoryUi() {
@@ -366,8 +509,7 @@ class MainActivity : AppCompatActivity() {
                 setOnClickListener {
                     searchInput.setText(item)
                     hideKeyboard()
-                    applySearch(item)
-                    mainPager.setCurrentItem(1, true)
+                    startSearch(item)
                 }
             }
             recentSearchContainer.addView(row)
@@ -517,7 +659,9 @@ class MainActivity : AppCompatActivity() {
                     accountStatusText.text = "Ключи сохранены и проверены"
                     accountStatusText.visibility = View.VISIBLE
                     resetAndReloadFeed()
-                    mainPager.setCurrentItem(1, true)
+                    if (currentSearchQuery.isNotEmpty()) {
+                        startSearch(currentSearchQuery)
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -533,6 +677,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun navigateToTab(index: Int) {
+        val current = mainPager.currentItem
+        if (current == index) return
+        val smooth = abs(current - index) == 1
+        mainPager.setCurrentItem(index, smooth)
+    }
+
     private fun buildBottomBar(): LinearLayout {
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -546,7 +697,6 @@ class MainActivity : AppCompatActivity() {
             "👤" to "Аккаунт"
         )
 
-        navButtons.clear()
         navIcons.clear()
         navLabels.clear()
 
@@ -569,10 +719,9 @@ class MainActivity : AppCompatActivity() {
                 setPadding(0, 8, 0, 8)
                 addView(iconView)
                 addView(labelView)
-                setOnClickListener { mainPager.setCurrentItem(index, true) }
+                setOnClickListener { navigateToTab(index) }
             }
 
-            navButtons.add(item)
             navIcons.add(iconView)
             navLabels.add(labelView)
             bar.addView(item)
@@ -592,61 +741,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun setupErrorStateView(parent: FrameLayout) {
-        errorStateLayout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setPadding(64, 48, 64, 48)
-            visibility = View.GONE
-        }
-
-        errorTitleText = TextView(this).apply {
-            textSize = 16f
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            setPadding(0, 0, 0, 32)
-        }
-
-        errorActionBtn = TextView(this).apply {
-            text = "Повторить"
-            textSize = 15f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            setPadding(56, 26, 56, 26)
-            background = GradientDrawable().apply {
-                cornerRadius = 32f
-                setColor(Color.parseColor("#FF2E63"))
-            }
-            setOnClickListener { loadMore() }
-        }
-
-        errorSettingsBtn = TextView(this).apply {
-            text = "Изменить User ID / API Key"
-            textSize = 14f
-            setTextColor(Color.parseColor("#A0A0AB"))
-            gravity = Gravity.CENTER
-            setPadding(32, 28, 32, 12)
-            visibility = View.GONE
-            setOnClickListener { mainPager.setCurrentItem(2, true) }
-        }
-
-        errorStateLayout.addView(errorTitleText)
-        errorStateLayout.addView(errorActionBtn)
-        errorStateLayout.addView(errorSettingsBtn)
-        parent.addView(errorStateLayout, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
-    }
-
     private fun setupTopBar(parent: FrameLayout) {
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(40, 72, 32, 20)
-        }
-
-        val leftBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         }
 
         val appTitle = TextView(this).apply {
@@ -658,54 +757,21 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 4, 24, 4)
             isClickable = true
             isFocusable = true
-            setOnClickListener { onLogoClick() }
+            setOnClickListener { resetAndReloadFeed() }
         }
 
-        activeSearchBadge = TextView(this).apply {
-            textSize = 12f
-            setTextColor(Color.parseColor("#FF4081"))
-            visibility = View.GONE
-            setShadowLayer(4f, 1f, 1f, Color.BLACK)
-            setOnClickListener {
-                searchInput.setText("")
-                applySearch("")
-            }
-        }
-
-        leftBox.addView(appTitle)
-        leftBox.addView(activeSearchBadge)
-        topBar.addView(leftBox)
+        topBar.addView(appTitle)
         parent.addView(topBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
-    }
-
-    private fun onLogoClick() {
-        if (currentSearchQuery.isNotEmpty()) {
-            searchInput.setText("")
-            applySearch("")
-        } else {
-            resetAndReloadFeed()
-        }
-    }
-
-    private fun applySearch(query: String) {
-        currentSearchQuery = query
-        if (query.isNotEmpty()) {
-            activeSearchBadge.text = "Поиск: $query  ✕"
-            activeSearchBadge.visibility = View.VISIBLE
-        } else {
-            activeSearchBadge.visibility = View.GONE
-        }
-        resetAndReloadFeed()
     }
 
     private fun resetAndReloadFeed() {
         evaluateEngagement()
         repo.saveSeenHistory()
-        posts.clear()
+        feedPosts.clear()
         currentPosition = -1
         postEnterTimeMs = 0L
-        adapter.notifyDataSetChanged()
-        loadMore()
+        feedAdapter.notifyDataSetChanged()
+        loadMoreFeed()
     }
 
     private fun styleAuthField(hintStr: String, valStr: String, numeric: Boolean = false): EditText {
@@ -861,9 +927,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun evaluateEngagement() {
-        if (currentPosition !in posts.indices || postEnterTimeMs == 0L) return
+        if (currentPosition !in feedPosts.indices || postEnterTimeMs == 0L) return
         val elapsedMs = SystemClock.elapsedRealtime() - postEnterTimeMs
-        val post = posts[currentPosition]
+        val post = feedPosts[currentPosition]
         repo.seenPostIds.add(post.id)
         if (post.isLiked || post.isDisliked) return
 
@@ -876,7 +942,7 @@ class MainActivity : AppCompatActivity() {
         if (delta != 0) repo.updateTagWeights(post.tags, delta)
     }
 
-    private fun toggleLike(post: PostItem, position: Int, forceLike: Boolean) {
+    private fun toggleLike(targetAdapter: FeedAdapter, post: PostItem, position: Int, forceLike: Boolean) {
         if (position == RecyclerView.NO_POSITION) return
         if (forceLike && post.isLiked) return
 
@@ -888,12 +954,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         post.isLiked = turningOn
-        adapter.notifyItemChanged(position, "REACTION_UPDATE")
+        targetAdapter.notifyItemChanged(position, "REACTION_UPDATE")
         repo.updateTagWeights(post.tags, if (post.isLiked) 5 else -4)
         repo.updateOwnerWeight(post.owner, if (post.isLiked) 2 else -2)
     }
 
-    private fun toggleDislike(post: PostItem, position: Int) {
+    private fun toggleDislike(targetAdapter: FeedAdapter, post: PostItem, position: Int) {
         if (position == RecyclerView.NO_POSITION) return
 
         val turningOn = !post.isDisliked
@@ -904,7 +970,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         post.isDisliked = turningOn
-        adapter.notifyItemChanged(position, "REACTION_UPDATE")
+        targetAdapter.notifyItemChanged(position, "REACTION_UPDATE")
         repo.updateTagWeights(post.tags, if (post.isDisliked) -6 else 6)
         repo.updateOwnerWeight(post.owner, if (post.isDisliked) -3 else 3)
     }
@@ -918,57 +984,89 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun loadMore() {
+    private fun loadMoreFeed() {
+        feedLoadJob?.cancel()
+        feedLoadJob = performFeedLoad(
+            items = feedPosts,
+            targetAdapter = feedAdapter,
+            loader = feedLoaderView,
+            errorViews = feedErrorViews,
+            query = "",
+            setLoading = { isFeedLoading = it }
+        )
+    }
+
+    private fun loadMoreSearch() {
+        if (currentSearchQuery.isEmpty()) return
+        searchLoadJob?.cancel()
+        searchLoadJob = performFeedLoad(
+            items = searchPosts,
+            targetAdapter = searchAdapter,
+            loader = searchLoaderView,
+            errorViews = searchErrorViews,
+            query = currentSearchQuery,
+            setLoading = { isSearchLoading = it },
+            onInitialSearchSuccess = { refreshSearchHistoryUi() }
+        )
+    }
+
+    private fun performFeedLoad(
+        items: MutableList<PostItem>,
+        targetAdapter: FeedAdapter,
+        loader: ProgressBar,
+        errorViews: FeedErrorViews,
+        query: String,
+        setLoading: (Boolean) -> Unit,
+        onInitialSearchSuccess: (() -> Unit)? = null
+    ): Job? {
         val prefs = repo.getPrefs()
         val userId = prefs.getString("user_id", "") ?: ""
         val apiKey = prefs.getString("api_key", "") ?: ""
-        if (userId.isEmpty() || apiKey.isEmpty()) return
+        if (userId.isEmpty() || apiKey.isEmpty()) return null
 
-        loadJob?.cancel()
-        isLoading = true
-        errorStateLayout.visibility = View.GONE
-        if (posts.isEmpty()) loaderView.visibility = View.VISIBLE
+        setLoading(true)
+        errorViews.container.visibility = View.GONE
+        if (items.isEmpty()) loader.visibility = View.VISIBLE
 
-        val querySnapshot = currentSearchQuery
-        val isInitialPage = posts.isEmpty()
+        val isInitialPage = items.isEmpty()
 
-        loadJob = lifecycleScope.launch(Dispatchers.IO) {
+        return lifecycleScope.launch(Dispatchers.IO) {
             try {
-                val existingIds = posts.map { it.id }.toSet()
-                val newItems = repo.loadPosts(userId, apiKey, querySnapshot, existingIds)
-                if (newItems.isNotEmpty() && querySnapshot.isNotEmpty() && isInitialPage) {
-                    repo.recordSearchInterest(querySnapshot)
-                    repo.addSearchHistory(querySnapshot)
+                val existingIds = items.map { it.id }.toSet()
+                val newItems = repo.loadPosts(userId, apiKey, query, existingIds)
+                if (newItems.isNotEmpty() && query.isNotEmpty() && isInitialPage) {
+                    repo.recordSearchInterest(query)
+                    repo.addSearchHistory(query)
                 }
                 withContext(Dispatchers.Main) {
-                    loaderView.visibility = View.GONE
-                    isLoading = false
-                    if (querySnapshot.isNotEmpty() && newItems.isNotEmpty() && isInitialPage) {
-                        refreshSearchHistoryUi()
+                    loader.visibility = View.GONE
+                    setLoading(false)
+                    if (query.isNotEmpty() && newItems.isNotEmpty() && isInitialPage) {
+                        onInitialSearchSuccess?.invoke()
                     }
                     if (newItems.isNotEmpty()) {
-                        val start = posts.size
-                        posts.addAll(newItems)
-                        adapter.notifyItemRangeInserted(start, newItems.size)
-                    } else if (posts.isEmpty()) {
-                        errorTitleText.text = "Ничего не найдено"
-                        errorActionBtn.text = "Обновить"
-                        errorSettingsBtn.visibility = View.GONE
-                        errorStateLayout.visibility = View.VISIBLE
+                        val start = items.size
+                        items.addAll(newItems)
+                        targetAdapter.notifyItemRangeInserted(start, newItems.size)
+                    } else if (items.isEmpty()) {
+                        errorViews.titleText.text = "Ничего не найдено"
+                        errorViews.actionBtn.text = "Обновить"
+                        errorViews.settingsBtn.visibility = View.GONE
+                        errorViews.container.visibility = View.VISIBLE
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
-                    loaderView.visibility = View.GONE
-                    isLoading = false
+                    loader.visibility = View.GONE
+                    setLoading(false)
                     val message = formatErrorMessage(e)
-                    if (posts.isEmpty()) {
-                        errorTitleText.text = message
-                        errorActionBtn.text = "Повторить"
-                        errorSettingsBtn.visibility = if (e is AuthException) View.VISIBLE else View.GONE
-                        errorStateLayout.visibility = View.VISIBLE
+                    if (items.isEmpty()) {
+                        errorViews.titleText.text = message
+                        errorViews.actionBtn.text = "Повторить"
+                        errorViews.settingsBtn.visibility = if (e is AuthException) View.VISIBLE else View.GONE
+                        errorViews.container.visibility = View.VISIBLE
                     } else {
                         Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
                     }
