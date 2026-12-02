@@ -20,8 +20,8 @@ class FeedAdapter(
     private val imageLoader: ImageLoader,
     private val onLikeClick: (PostItem, Int) -> Unit,
     private val onDoubleTapLike: (PostItem, Int) -> Unit,
-    private val onSaveClick: (PostItem) -> Unit,
-    private val onSettingsClick: () -> Unit
+    private val onDislikeClick: (PostItem, Int) -> Unit,
+    private val onSaveClick: (PostItem) -> Unit
 ) : RecyclerView.Adapter<FeedAdapter.PostViewHolder>() {
 
     class PostViewHolder(
@@ -29,8 +29,9 @@ class FeedAdapter(
         val imageView: ImageView,
         val tagsText: TextView,
         val likeBtn: TextView,
-        val saveBtn: TextView,
-        val settingsBtn: TextView
+        val dislikeBtn: TextView,
+        val dislikeBg: GradientDrawable,
+        val saveBtn: TextView
     ) : RecyclerView.ViewHolder(container)
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): PostViewHolder {
@@ -63,7 +64,7 @@ class FeedAdapter(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.BOTTOM or Gravity.START
         ).apply {
-            setMargins(36, 0, 180, 64)
+            setMargins(36, 0, 180, 40)
         }
         container.addView(tagsText, tagsParams)
 
@@ -72,40 +73,42 @@ class FeedAdapter(
             gravity = Gravity.CENTER_HORIZONTAL
         }
 
-        fun createCircleButton(iconText: String): TextView {
-            return TextView(context).apply {
+        fun createCircleButton(iconText: String): Pair<TextView, GradientDrawable> {
+            val bg = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#66000000"))
+            }
+            val btn = TextView(context).apply {
                 text = iconText
                 textSize = 24f
                 gravity = Gravity.CENTER
                 setTextColor(Color.WHITE)
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(Color.parseColor("#66000000"))
-                }
+                background = bg
                 layoutParams = LinearLayout.LayoutParams(130, 130).apply {
-                    setMargins(0, 16, 0, 16)
+                    setMargins(0, 14, 0, 14)
                 }
             }
+            return btn to bg
         }
 
-        val likeBtn = createCircleButton("🤍")
-        val saveBtn = createCircleButton("⬇️")
-        val settingsBtn = createCircleButton("⚙️")
+        val (likeBtn, _) = createCircleButton("🤍")
+        val (dislikeBtn, dislikeBg) = createCircleButton("👎")
+        val (saveBtn, _) = createCircleButton("⬇️")
 
         rightPanel.addView(likeBtn)
+        rightPanel.addView(dislikeBtn)
         rightPanel.addView(saveBtn)
-        rightPanel.addView(settingsBtn)
 
         val panelParams = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.BOTTOM or Gravity.END
         ).apply {
-            setMargins(0, 0, 28, 72)
+            setMargins(0, 0, 28, 44)
         }
         container.addView(rightPanel, panelParams)
 
-        val holder = PostViewHolder(container, imageView, tagsText, likeBtn, saveBtn, settingsBtn)
+        val holder = PostViewHolder(container, imageView, tagsText, likeBtn, dislikeBtn, dislikeBg, saveBtn)
 
         val gestureDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
             override fun onDown(e: MotionEvent): Boolean = true
@@ -161,10 +164,17 @@ class FeedAdapter(
             .start()
     }
 
-    // Частичное обновление: меняем только сердечко без перезагрузки картинки (убирает мигание)
+    private fun bindReactionState(holder: PostViewHolder, item: PostItem) {
+        holder.likeBtn.text = if (item.isLiked) "❤️" else "🤍"
+        holder.dislikeBg.setColor(
+            if (item.isDisliked) Color.parseColor("#CCFF2E63") else Color.parseColor("#66000000")
+        )
+        holder.dislikeBtn.alpha = if (item.isDisliked) 1f else 0.85f
+    }
+
     override fun onBindViewHolder(holder: PostViewHolder, position: Int, payloads: MutableList<Any>) {
-        if (payloads.contains("LIKE_UPDATE")) {
-            holder.likeBtn.text = if (items[position].isLiked) "❤️" else "🤍"
+        if (payloads.contains("REACTION_UPDATE")) {
+            bindReactionState(holder, items[position])
         } else {
             super.onBindViewHolder(holder, position, payloads)
         }
@@ -179,11 +189,11 @@ class FeedAdapter(
         }
 
         holder.tagsText.text = item.tags.take(8).joinToString("  ") { "#$it" }
-        holder.likeBtn.text = if (item.isLiked) "❤️" else "🤍"
+        bindReactionState(holder, item)
 
         holder.likeBtn.setOnClickListener { onLikeClick(item, holder.adapterPosition) }
+        holder.dislikeBtn.setOnClickListener { onDislikeClick(item, holder.adapterPosition) }
         holder.saveBtn.setOnClickListener { onSaveClick(item) }
-        holder.settingsBtn.setOnClickListener { onSettingsClick() }
     }
 
     override fun getItemCount(): Int = items.size

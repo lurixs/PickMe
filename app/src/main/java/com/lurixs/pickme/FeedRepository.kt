@@ -28,7 +28,8 @@ data class PostItem(
     val sampleUrl: String,
     val tags: List<String>,
     val owner: String,
-    var isLiked: Boolean = false
+    var isLiked: Boolean = false,
+    var isDisliked: Boolean = false
 )
 
 class FeedRepository(private val context: Context) {
@@ -57,6 +58,31 @@ class FeedRepository(private val context: Context) {
         getPrefs().edit().putString("seen_ids", recent).apply()
     }
 
+    fun applyDailyDecay() {
+        val prefs = getPrefs()
+        val now = System.currentTimeMillis()
+        val lastDecay = prefs.getLong("last_decay_ts", 0L)
+        val dayMs = 24L * 60L * 60L * 1000L
+
+        if (lastDecay == 0L) {
+            prefs.edit().putLong("last_decay_ts", now).apply()
+            return
+        }
+        if (now - lastDecay < dayMs) return
+
+        val editor = prefs.edit()
+        for ((key, value) in prefs.all) {
+            if ((key.startsWith("tag_score_") || key.startsWith("owner_score_")) && value is Int && value != 0) {
+                var decayed = (value * 0.9f).toInt()
+                if (decayed == value) {
+                    decayed = if (value > 0) value - 1 else value + 1
+                }
+                if (decayed == 0) editor.remove(key) else editor.putInt(key, decayed)
+            }
+        }
+        editor.putLong("last_decay_ts", now).apply()
+    }
+
     fun updateTagWeights(tags: List<String>, delta: Int) {
         val prefs = getPrefs()
         val editor = prefs.edit()
@@ -68,6 +94,69 @@ class FeedRepository(private val context: Context) {
             val current = prefs.getInt(key, 0)
             val updated = (current + delta).coerceIn(-10, 40)
             if (updated == 0) editor.remove(key) else editor.putInt(key, updated)
+        }
+        editor.apply()
+    }
+
+    fun updateOwnerWeight(owner: String, delta: Int) {
+        if (owner.isBlank() || owner == "unknown") return
+        val prefs = getPrefs()
+        val key = "owner_score_$owner"
+        val current = prefs.getInt(key, 0)
+        val updated = (current + delta).coerceIn(-10, 25)
+        prefs.edit().apply {
+            if (updated == 0) remove(key) else putInt(key, updated)
+        }.apply()
+    }
+
+    fun recordSearchInterest(query: String) {
+        val tokens = query.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+        val positiveTags = mutableListOf<String>()
+        val negativeTags = mutableListOf<String>()
+
+        for (token in tokens) {
+            if (token.contains(":")) continue
+            if (token.startsWith("-")) {
+                val clean = token.removePrefix("-").lowercase()
+                if (clean.length > 2 && clean !in genericTags) negativeTags.add(clean)
+            } else {
+                val clean = token.lowercase()
+                if (clean.length > 2 && clean !in genericTags) positiveTags.add(clean)
+            }
+        }
+
+        if (positiveTags.isNotEmpty()) updateTagWeights(positiveTags, 4)
+        if (negativeTags.isNotEmpty()) updateTagWeights(negativeTags, -3)
+    }
+
+    fun getSearchHistory(): List<String> {
+        val raw = getPrefs().getString("recent_searches", "[]") ?: "[]"
+        return runCatching {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).map { arr.getString(it) }.filter { it.isNotBlank() }
+        }.getOrDefault(emptyList())
+    }
+
+    fun addSearchHistory(query: String) {
+        val clean = query.trim()
+        if (clean.isEmpty()) return
+        val updated = mutableListOf(clean)
+        updated.addAll(getSearchHistory().filterNot { it.equals(clean, ignoreCase = true) })
+        val arr = JSONArray(updated.take(8))
+        getPrefs().edit().putString("recent_searches", arr.toString()).apply()
+    }
+
+    fun clearSearchHistory() {
+        getPrefs().edit().remove("recent_searches").apply()
+    }
+
+    fun clearRecommendations() {
+        val prefs = getPrefs()
+        val editor = prefs.edit()
+        for (key in prefs.all.keys) {
+            if (key.startsWith("tag_score_") || key.startsWith("owner_score_")) {
+                editor.remove(key)
+            }
         }
         editor.apply()
     }
@@ -183,47 +272,65 @@ class FeedRepository(private val context: Context) {
         val encodedUser = URLEncoder.encode(userId, "UTF-8")
         val encodedKey = URLEncoder.encode(apiKey, "UTF-8")
         val encodedTags = URLEncoder.encode(allTags.joinToString(" "), "UTF-8")
-        val pid = if (ignoreSeen) Random.nextInt(0, 15) else if (targetTag != null) Random.nextInt(0, 25) else Random.nextInt(0, 60)
+        val initialPid = if (ignoreSeen) Random.nextInt(0, 15) else if (targetTag != null) Random.nextInt(0, 25) else Random.nextInt(0, 60)
 
-        val urlString =
-            "https://api.rule34.xxx/index.php?page=dapi&s=post&q=index&json=1&limit=25&pid=$pid&user_id=$encodedUser&api_key=$encodedKey&tags=$encodedTags"
-        val responseText = executeApiRequest(urlString)
-        if (responseText.isEmpty()) return emptyList()
+        fun requestCandidates(pid: Int): MutableList<PostItem> {
+            val urlString =
+                "https://api.rule34.xxx/index.php?page=dapi&s=post&q=index&json=1&limit=25&pid=$pid&user_id=$encodedUser&api_key=$encodedKey&tags=$encodedTags"
+            val responseText = executeApiRequest(urlString)
+            if (responseText.isEmpty()) return mutableListOf()
 
-        val jsonArray = JSONArray(responseText)
-        val candidates = mutableListOf<PostItem>()
+            val jsonArray = JSONArray(responseText)
+            val result = mutableListOf<PostItem>()
 
-        for (i in 0 until jsonArray.length()) {
-            val obj = jsonArray.getJSONObject(i)
-            val id = obj.optLong("id")
-            val fileUrl = obj.optString("file_url")
-            val sampleUrl = obj.optString("sample_url").ifEmpty { fileUrl }
-            val tagsRaw = obj.optString("tags")
-            val owner = obj.optString("owner", "unknown")
+            for (i in 0 until jsonArray.length()) {
+                val obj = jsonArray.getJSONObject(i)
+                val id = obj.optLong("id")
+                val fileUrl = obj.optString("file_url")
+                val sampleUrl = obj.optString("sample_url").ifEmpty { fileUrl }
+                val tagsRaw = obj.optString("tags")
+                val owner = obj.optString("owner", "unknown")
 
-            val lower = fileUrl.substringBefore('?').lowercase()
-            val isImage = lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") || lower.endsWith(".gif")
-            val notSeen = ignoreSeen || (id !in seenPostIds)
+                val lower = fileUrl.substringBefore('?').lowercase()
+                val isImage = lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") || lower.endsWith(".gif")
+                val notSeen = ignoreSeen || (id !in seenPostIds)
 
-            if (isImage && id !in existingIds && notSeen) {
-                candidates.add(
-                    PostItem(
-                        id = id,
-                        fileUrl = fileUrl,
-                        sampleUrl = sampleUrl,
-                        tags = tagsRaw.split(" ").filter { it.isNotBlank() },
-                        owner = owner
+                if (isImage && id !in existingIds && notSeen) {
+                    result.add(
+                        PostItem(
+                            id = id,
+                            fileUrl = fileUrl,
+                            sampleUrl = sampleUrl,
+                            tags = tagsRaw.split(" ").filter { it.isNotBlank() },
+                            owner = owner
+                        )
                     )
-                )
+                }
             }
+            return result
         }
 
-        candidates.shuffle()
+        var candidates = requestCandidates(initialPid)
+        if (candidates.isEmpty() && initialPid > 0) {
+            candidates = requestCandidates(0)
+        }
+        if (candidates.isEmpty()) return emptyList()
+
+        val allPrefs = getPrefs().all
+        val scoredCandidates = candidates.map { item ->
+            var score = 0
+            for (tag in item.tags) {
+                score += (allPrefs["tag_score_$tag"] as? Int) ?: 0
+            }
+            score += ((allPrefs["owner_score_${item.owner}"] as? Int) ?: 0) * 2
+            score += Random.nextInt(-6, 7)
+            item to score
+        }.sortedByDescending { it.second }
 
         val ownerCounter = mutableMapOf<String, Int>()
         val diverseResult = mutableListOf<PostItem>()
 
-        for (item in candidates) {
+        for ((item, _) in scoredCandidates) {
             val count = ownerCounter.getOrDefault(item.owner, 0)
             if (count < 2 || ignoreSeen) {
                 diverseResult.add(item)

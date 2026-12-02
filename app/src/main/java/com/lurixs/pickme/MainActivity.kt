@@ -9,7 +9,10 @@ import android.os.SystemClock
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
+import android.view.inputmethod.InputMethodManager
 import android.widget.*
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
@@ -27,8 +30,9 @@ import kotlinx.coroutines.withContext
 class MainActivity : AppCompatActivity() {
 
     private lateinit var repo: FeedRepository
-    private lateinit var rootContainer: FrameLayout
-    private lateinit var viewPager: ViewPager2
+    private lateinit var outerRoot: FrameLayout
+    private lateinit var mainPager: ViewPager2
+    private lateinit var feedViewPager: ViewPager2
     private lateinit var adapter: FeedAdapter
     private lateinit var loaderView: ProgressBar
     private lateinit var activeSearchBadge: TextView
@@ -36,6 +40,19 @@ class MainActivity : AppCompatActivity() {
     private lateinit var errorTitleText: TextView
     private lateinit var errorActionBtn: TextView
     private lateinit var errorSettingsBtn: TextView
+
+    private lateinit var searchInput: EditText
+    private lateinit var recentSearchContainer: LinearLayout
+    private lateinit var clearHistoryBtn: TextView
+
+    private lateinit var accountUserIdInput: EditText
+    private lateinit var accountApiKeyInput: EditText
+    private lateinit var accountStatusText: TextView
+    private lateinit var accountSaveBtn: TextView
+
+    private val navButtons = mutableListOf<LinearLayout>()
+    private val navIcons = mutableListOf<TextView>()
+    private val navLabels = mutableListOf<TextView>()
     private var authOverlay: LinearLayout? = null
 
     private val posts = mutableListOf<PostItem>()
@@ -46,11 +63,103 @@ class MainActivity : AppCompatActivity() {
     private var currentPosition = -1
     private var postEnterTimeMs = 0L
 
+    private class MainPagerAdapter(private val pages: List<View>) :
+        RecyclerView.Adapter<MainPagerAdapter.PageViewHolder>() {
+
+        class PageViewHolder(view: View) : RecyclerView.ViewHolder(view)
+
+        override fun getItemCount(): Int = pages.size
+
+        override fun getItemViewType(position: Int): Int = position
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): PageViewHolder {
+            val page = pages[viewType]
+            page.layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            return PageViewHolder(page)
+        }
+
+        override fun onBindViewHolder(holder: PageViewHolder, position: Int) = Unit
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         repo = FeedRepository(this)
         repo.loadSeenHistory()
+        repo.applyDailyDecay()
+
+        outerRoot = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#0D0D10"))
+        }
+
+        val mainLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        val searchPage = buildSearchPage()
+        val feedPage = buildFeedPage()
+        val accountPage = buildAccountPage()
+
+        mainPager = ViewPager2(this).apply {
+            orientation = ViewPager2.ORIENTATION_HORIZONTAL
+            offscreenPageLimit = 2
+            this.adapter = MainPagerAdapter(listOf(searchPage, feedPage, accountPage))
+            setCurrentItem(1, false)
+        }
+
+        val bottomBar = buildBottomBar()
+        updateBottomBarSelection(1)
+
+        mainPager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
+            override fun onPageSelected(position: Int) {
+                super.onPageSelected(position)
+                updateBottomBarSelection(position)
+                if (position == 1) {
+                    if (currentPosition >= 0) postEnterTimeMs = SystemClock.elapsedRealtime()
+                } else {
+                    evaluateEngagement()
+                    postEnterTimeMs = 0L
+                    repo.saveSeenHistory()
+                }
+                if (position != 0 && position != 2) {
+                    hideKeyboard()
+                }
+            }
+        })
+
+        mainLayout.addView(mainPager, LinearLayout.LayoutParams(-1, 0, 1f))
+        mainLayout.addView(bottomBar, LinearLayout.LayoutParams(-1, -2))
+        outerRoot.addView(mainLayout, FrameLayout.LayoutParams(-1, -1))
+
+        setContentView(outerRoot)
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (authOverlay != null) return
+                if (mainPager.currentItem != 1) {
+                    mainPager.setCurrentItem(1, true)
+                } else {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                }
+            }
+        })
+
+        val prefs = repo.getPrefs()
+        if (prefs.getString("api_key", "").isNullOrEmpty() || prefs.getString("user_id", "").isNullOrEmpty()) {
+            showInitialAuthOverlay()
+        } else {
+            loadMore()
+        }
+    }
+
+    private fun buildFeedPage(): FrameLayout {
+        val feedContainer = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+        }
 
         val imageLoader = ImageLoader.Builder(this)
             .components {
@@ -59,9 +168,7 @@ class MainActivity : AppCompatActivity() {
             }
             .build()
 
-        rootContainer = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
-
-        viewPager = ViewPager2(this).apply {
+        feedViewPager = ViewPager2(this).apply {
             orientation = ViewPager2.ORIENTATION_VERTICAL
             offscreenPageLimit = 2
         }
@@ -71,12 +178,12 @@ class MainActivity : AppCompatActivity() {
             imageLoader = imageLoader,
             onLikeClick = { post, pos -> toggleLike(post, pos, forceLike = false) },
             onDoubleTapLike = { post, pos -> if (!post.isLiked) toggleLike(post, pos, forceLike = true) },
-            onSaveClick = { post -> downloadPost(post) },
-            onSettingsClick = { showAuthScreen(isInitialSetup = false) }
+            onDislikeClick = { post, pos -> toggleDislike(post, pos) },
+            onSaveClick = { post -> downloadPost(post) }
         )
-        viewPager.adapter = adapter
+        feedViewPager.adapter = adapter
 
-        viewPager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
+        feedViewPager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
             override fun onPageSelected(position: Int) {
                 super.onPageSelected(position)
                 evaluateEngagement()
@@ -86,24 +193,406 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        rootContainer.addView(viewPager, FrameLayout.LayoutParams(-1, -1))
-        setupErrorStateView()
-        setupTopBar()
+        feedContainer.addView(feedViewPager, FrameLayout.LayoutParams(-1, -1))
+        setupErrorStateView(feedContainer)
+        setupTopBar(feedContainer)
 
         loaderView = ProgressBar(this).apply { visibility = View.GONE }
-        rootContainer.addView(loaderView, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+        feedContainer.addView(loaderView, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
 
-        setContentView(rootContainer)
+        return feedContainer
+    }
 
-        val prefs = repo.getPrefs()
-        if (prefs.getString("api_key", "").isNullOrEmpty() || prefs.getString("user_id", "").isNullOrEmpty()) {
-            showAuthScreen(isInitialSetup = true)
-        } else {
-            loadMore()
+    private fun buildSearchPage(): ScrollView {
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#0D0D10"))
+            isFillViewport = true
+        }
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(56, 96, 56, 48)
+        }
+
+        val title = TextView(this).apply {
+            text = "Поиск по тегам"
+            textSize = 26f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            setPadding(0, 0, 0, 12)
+        }
+
+        val hint = TextView(this).apply {
+            text = "Вводите теги через пробел. Для исключения используйте минус.\nПример: blue_eyes solo -ai_generated"
+            textSize = 13f
+            setTextColor(Color.parseColor("#9A9AA6"))
+            setPadding(0, 0, 0, 32)
+        }
+
+        searchInput = EditText(this).apply {
+            this.hint = "Введите теги..."
+            setText(currentSearchQuery)
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#6E6E7A"))
+            textSize = 16f
+            setSingleLine(true)
+            setPadding(40, 34, 40, 34)
+            background = GradientDrawable().apply {
+                cornerRadius = 28f
+                setColor(Color.parseColor("#1C1C24"))
+                setStroke(2, Color.parseColor("#2E2E3A"))
+            }
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, 0, 0, 24) }
+        }
+
+        val buttonsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, 0, 0, 40) }
+        }
+
+        val searchBtn = TextView(this).apply {
+            text = "Найти"
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(0, 32, 0, 32)
+            background = GradientDrawable().apply {
+                cornerRadius = 28f
+                setColor(Color.parseColor("#FF2E63"))
+            }
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(0, 0, 16, 0) }
+            setOnClickListener {
+                val query = searchInput.text.toString().trim()
+                hideKeyboard()
+                applySearch(query)
+                mainPager.setCurrentItem(1, true)
+            }
+        }
+
+        val resetBtn = TextView(this).apply {
+            text = "Сбросить"
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(36, 32, 36, 32)
+            background = GradientDrawable().apply {
+                cornerRadius = 28f
+                setColor(Color.parseColor("#1C1C24"))
+                setStroke(2, Color.parseColor("#2E2E3A"))
+            }
+            setOnClickListener {
+                searchInput.setText("")
+                hideKeyboard()
+                applySearch("")
+                mainPager.setCurrentItem(1, true)
+            }
+        }
+
+        buttonsRow.addView(searchBtn)
+        buttonsRow.addView(resetBtn)
+
+        val recentHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 8, 0, 16)
+        }
+
+        val recentTitle = TextView(this).apply {
+            text = "Недавние запросы"
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#C8C8D4"))
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        }
+
+        clearHistoryBtn = TextView(this).apply {
+            text = "Очистить"
+            textSize = 13f
+            setTextColor(Color.parseColor("#8E8E99"))
+            setPadding(16, 8, 0, 8)
+            setOnClickListener {
+                repo.clearSearchHistory()
+                refreshSearchHistoryUi()
+            }
+        }
+
+        recentHeader.addView(recentTitle)
+        recentHeader.addView(clearHistoryBtn)
+
+        recentSearchContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        root.addView(title)
+        root.addView(hint)
+        root.addView(searchInput)
+        root.addView(buttonsRow)
+        root.addView(recentHeader)
+        root.addView(recentSearchContainer)
+        scroll.addView(root)
+
+        refreshSearchHistoryUi()
+        return scroll
+    }
+
+    private fun refreshSearchHistoryUi() {
+        recentSearchContainer.removeAllViews()
+        val history = repo.getSearchHistory()
+        clearHistoryBtn.visibility = if (history.isEmpty()) View.GONE else View.VISIBLE
+
+        if (history.isEmpty()) {
+            val emptyText = TextView(this).apply {
+                text = "История поиска пока пуста"
+                textSize = 13f
+                setTextColor(Color.parseColor("#6E6E7A"))
+                setPadding(0, 8, 0, 8)
+            }
+            recentSearchContainer.addView(emptyText)
+            return
+        }
+
+        for (item in history) {
+            val row = TextView(this).apply {
+                text = "🔍  $item"
+                textSize = 15f
+                setTextColor(Color.WHITE)
+                setPadding(36, 28, 36, 28)
+                background = GradientDrawable().apply {
+                    cornerRadius = 22f
+                    setColor(Color.parseColor("#16161D"))
+                }
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, 0, 0, 14) }
+                setOnClickListener {
+                    searchInput.setText(item)
+                    hideKeyboard()
+                    applySearch(item)
+                    mainPager.setCurrentItem(1, true)
+                }
+            }
+            recentSearchContainer.addView(row)
         }
     }
 
-    private fun setupErrorStateView() {
+    private fun buildAccountPage(): ScrollView {
+        val prefs = repo.getPrefs()
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#0D0D10"))
+            isFillViewport = true
+        }
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(56, 96, 56, 48)
+        }
+
+        val title = TextView(this).apply {
+            text = "Аккаунт"
+            textSize = 26f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            setPadding(0, 0, 0, 8)
+        }
+
+        val subtitle = TextView(this).apply {
+            text = "Настройки доступа к API и персонализации"
+            textSize = 13f
+            setTextColor(Color.parseColor("#9A9AA6"))
+            setPadding(0, 0, 0, 40)
+        }
+
+        val apiSectionTitle = TextView(this).apply {
+            text = "Подключение API"
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#C8C8D4"))
+            setPadding(0, 0, 0, 18)
+        }
+
+        accountUserIdInput = styleAuthField("User ID", prefs.getString("user_id", "") ?: "", numeric = true)
+        accountApiKeyInput = styleAuthField("API Key", prefs.getString("api_key", "") ?: "")
+
+        accountStatusText = TextView(this).apply {
+            textSize = 13f
+            setTextColor(Color.parseColor("#FF5252"))
+            visibility = View.GONE
+            setPadding(0, 0, 0, 20)
+        }
+
+        accountSaveBtn = TextView(this).apply {
+            text = "Сохранить и проверить"
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(0, 34, 0, 34)
+            background = GradientDrawable().apply {
+                cornerRadius = 28f
+                setColor(Color.parseColor("#FF2E63"))
+            }
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, 8, 0, 20) }
+            setOnClickListener { saveAccountCredentials() }
+        }
+
+        val footerNote = TextView(this).apply {
+            text = "Ключи сохраняются только локально на вашем устройстве"
+            textSize = 12f
+            setTextColor(Color.parseColor("#6E6E7A"))
+            setPadding(0, 0, 0, 48)
+        }
+
+        val recsTitle = TextView(this).apply {
+            text = "Рекомендации"
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#C8C8D4"))
+            setPadding(0, 0, 0, 18)
+        }
+
+        val resetRecsBtn = TextView(this).apply {
+            text = "Сбросить веса рекомендаций"
+            textSize = 15f
+            setTextColor(Color.parseColor("#FF7A99"))
+            gravity = Gravity.CENTER
+            setPadding(0, 30, 0, 30)
+            background = GradientDrawable().apply {
+                cornerRadius = 28f
+                setColor(Color.parseColor("#1C1C24"))
+                setStroke(2, Color.parseColor("#3A242D"))
+            }
+            setOnClickListener {
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Сбросить рекомендации?")
+                    .setMessage("Оценки тегов и авторов будут очищены. Ключи API сохранятся.")
+                    .setPositiveButton("Сбросить") { _, _ ->
+                        repo.clearRecommendations()
+                        Toast.makeText(this@MainActivity, "Рекомендации сброшены", Toast.LENGTH_SHORT).show()
+                        resetAndReloadFeed()
+                    }
+                    .setNegativeButton("Отмена", null)
+                    .show()
+            }
+        }
+
+        root.addView(title)
+        root.addView(subtitle)
+        root.addView(apiSectionTitle)
+        root.addView(accountUserIdInput)
+        root.addView(accountApiKeyInput)
+        root.addView(accountStatusText)
+        root.addView(accountSaveBtn)
+        root.addView(footerNote)
+        root.addView(recsTitle)
+        root.addView(resetRecsBtn)
+
+        scroll.addView(root)
+        return scroll
+    }
+
+    private fun saveAccountCredentials() {
+        if (authJob?.isActive == true) return
+        val uid = accountUserIdInput.text.toString().trim()
+        val key = accountApiKeyInput.text.toString().trim()
+
+        if (uid.isEmpty() || key.isEmpty()) {
+            accountStatusText.setTextColor(Color.parseColor("#FF5252"))
+            accountStatusText.text = "Заполните User ID и API Key"
+            accountStatusText.visibility = View.VISIBLE
+            return
+        }
+
+        accountStatusText.visibility = View.GONE
+        accountSaveBtn.text = "Проверка..."
+        accountSaveBtn.alpha = 0.7f
+        hideKeyboard()
+
+        authJob = lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                repo.verifyCredentials(uid, key)
+                withContext(Dispatchers.Main) {
+                    repo.getPrefs().edit().putString("user_id", uid).putString("api_key", key).apply()
+                    accountSaveBtn.text = "Сохранить и проверить"
+                    accountSaveBtn.alpha = 1f
+                    accountStatusText.setTextColor(Color.parseColor("#4CAF50"))
+                    accountStatusText.text = "Ключи сохранены и проверены"
+                    accountStatusText.visibility = View.VISIBLE
+                    resetAndReloadFeed()
+                    mainPager.setCurrentItem(1, true)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    accountSaveBtn.text = "Сохранить и проверить"
+                    accountSaveBtn.alpha = 1f
+                    accountStatusText.setTextColor(Color.parseColor("#FF5252"))
+                    accountStatusText.text = formatErrorMessage(e)
+                    accountStatusText.visibility = View.VISIBLE
+                }
+            }
+        }
+    }
+
+    private fun buildBottomBar(): LinearLayout {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Color.parseColor("#121218"))
+            setPadding(0, 14, 0, 18)
+        }
+
+        val tabs = listOf(
+            "🔍" to "Поиск",
+            "🔥" to "Лента",
+            "👤" to "Аккаунт"
+        )
+
+        navButtons.clear()
+        navIcons.clear()
+        navLabels.clear()
+
+        tabs.forEachIndexed { index, (icon, label) ->
+            val iconView = TextView(this).apply {
+                text = icon
+                textSize = 18f
+                gravity = Gravity.CENTER
+            }
+            val labelView = TextView(this).apply {
+                text = label
+                textSize = 12f
+                gravity = Gravity.CENTER
+                setPadding(0, 4, 0, 0)
+            }
+            val item = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                setPadding(0, 8, 0, 8)
+                addView(iconView)
+                addView(labelView)
+                setOnClickListener { mainPager.setCurrentItem(index, true) }
+            }
+
+            navButtons.add(item)
+            navIcons.add(iconView)
+            navLabels.add(labelView)
+            bar.addView(item)
+        }
+
+        return bar
+    }
+
+    private fun updateBottomBarSelection(selectedIndex: Int) {
+        navLabels.forEachIndexed { index, label ->
+            val isSelected = index == selectedIndex
+            label.setTextColor(
+                if (isSelected) Color.parseColor("#FF2E63") else Color.parseColor("#8E8E99")
+            )
+            label.typeface = if (isSelected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            navIcons[index].alpha = if (isSelected) 1f else 0.55f
+        }
+    }
+
+    private fun setupErrorStateView(parent: FrameLayout) {
         errorStateLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
@@ -139,20 +628,20 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
             setPadding(32, 28, 32, 12)
             visibility = View.GONE
-            setOnClickListener { showAuthScreen(isInitialSetup = false) }
+            setOnClickListener { mainPager.setCurrentItem(2, true) }
         }
 
         errorStateLayout.addView(errorTitleText)
         errorStateLayout.addView(errorActionBtn)
         errorStateLayout.addView(errorSettingsBtn)
-        rootContainer.addView(errorStateLayout, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+        parent.addView(errorStateLayout, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
     }
 
-    private fun setupTopBar() {
+    private fun setupTopBar(parent: FrameLayout) {
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(40, 80, 32, 24)
+            setPadding(40, 72, 32, 20)
         }
 
         val leftBox = LinearLayout(this).apply {
@@ -177,66 +666,25 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.parseColor("#FF4081"))
             visibility = View.GONE
             setShadowLayer(4f, 1f, 1f, Color.BLACK)
-            setOnClickListener { applySearch("") }
+            setOnClickListener {
+                searchInput.setText("")
+                applySearch("")
+            }
         }
 
         leftBox.addView(appTitle)
         leftBox.addView(activeSearchBadge)
-
-        val searchBtn = TextView(this).apply {
-            text = "🔍"
-            textSize = 20f
-            gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#66000000"))
-            }
-            layoutParams = LinearLayout.LayoutParams(116, 116)
-            setOnClickListener { showSearchDialog() }
-        }
-
         topBar.addView(leftBox)
-        topBar.addView(searchBtn)
-        rootContainer.addView(topBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+        parent.addView(topBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
     }
 
     private fun onLogoClick() {
         if (currentSearchQuery.isNotEmpty()) {
+            searchInput.setText("")
             applySearch("")
-            Toast.makeText(this, "Поиск сброшен, обновляю ленту", Toast.LENGTH_SHORT).show()
         } else {
             resetAndReloadFeed()
-            Toast.makeText(this, "Обновляю ленту...", Toast.LENGTH_SHORT).show()
         }
-    }
-
-    private fun showSearchDialog() {
-        val layout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(50, 36, 50, 12)
-        }
-        val searchInput = EditText(this).apply {
-            hint = "Введите теги (через пробел)"
-            setText(currentSearchQuery)
-            setSingleLine(true)
-        }
-        val hintText = TextView(this).apply {
-            text = "Пример: blue_eyes solo\nИсключить тег: -ai_generated"
-            textSize = 12f
-            setTextColor(Color.GRAY)
-            setPadding(0, 16, 0, 0)
-        }
-        layout.addView(searchInput)
-        layout.addView(hintText)
-
-        AlertDialog.Builder(this)
-            .setTitle("Поиск по тегам")
-            .setView(layout)
-            .setPositiveButton("Найти") { _, _ -> applySearch(searchInput.text.toString().trim()) }
-            .setNeutralButton("Сбросить") { _, _ -> applySearch("") }
-            .setNegativeButton("Отмена", null)
-            .show()
     }
 
     private fun applySearch(query: String) {
@@ -260,7 +708,26 @@ class MainActivity : AppCompatActivity() {
         loadMore()
     }
 
-    private fun showAuthScreen(isInitialSetup: Boolean) {
+    private fun styleAuthField(hintStr: String, valStr: String, numeric: Boolean = false): EditText {
+        return EditText(this).apply {
+            hint = hintStr
+            setText(valStr)
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#6E6E7A"))
+            textSize = 16f
+            setSingleLine(true)
+            if (numeric) inputType = InputType.TYPE_CLASS_NUMBER
+            setPadding(44, 36, 44, 36)
+            background = GradientDrawable().apply {
+                cornerRadius = 28f
+                setColor(Color.parseColor("#1C1C24"))
+                setStroke(2, Color.parseColor("#2E2E3A"))
+            }
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, 0, 0, 28) }
+        }
+    }
+
+    private fun showInitialAuthOverlay() {
         if (authOverlay != null) return
         val prefs = repo.getPrefs()
 
@@ -289,27 +756,8 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 12, 0, 64)
         }
 
-        fun styleField(hintStr: String, valStr: String, numeric: Boolean = false): EditText {
-            return EditText(this).apply {
-                hint = hintStr
-                setText(valStr)
-                setTextColor(Color.WHITE)
-                setHintTextColor(Color.parseColor("#6E6E7A"))
-                textSize = 16f
-                setSingleLine(true)
-                if (numeric) inputType = InputType.TYPE_CLASS_NUMBER
-                setPadding(44, 38, 44, 38)
-                background = GradientDrawable().apply {
-                    cornerRadius = 32f
-                    setColor(Color.parseColor("#1C1C24"))
-                    setStroke(2, Color.parseColor("#2E2E3A"))
-                }
-                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, 0, 0, 32) }
-            }
-        }
-
-        val userIdInput = styleField("User ID", prefs.getString("user_id", "") ?: "", numeric = true)
-        val apiKeyInput = styleField("API Key", prefs.getString("api_key", "") ?: "")
+        val userIdInput = styleAuthField("User ID", prefs.getString("user_id", "") ?: "", numeric = true)
+        val apiKeyInput = styleAuthField("API Key", prefs.getString("api_key", "") ?: "")
 
         val authStatusText = TextView(this).apply {
             textSize = 13f
@@ -353,8 +801,11 @@ class MainActivity : AppCompatActivity() {
                     repo.verifyCredentials(uid, key)
                     withContext(Dispatchers.Main) {
                         prefs.edit().putString("user_id", uid).putString("api_key", key).apply()
-                        rootContainer.removeView(overlay)
+                        accountUserIdInput.setText(uid)
+                        accountApiKeyInput.setText(key)
+                        outerRoot.removeView(overlay)
                         authOverlay = null
+                        hideKeyboard()
                         resetAndReloadFeed()
                     }
                 } catch (e: CancellationException) {
@@ -385,24 +836,8 @@ class MainActivity : AppCompatActivity() {
         overlay.addView(continueBtn)
         overlay.addView(footerNote)
 
-        if (!isInitialSetup) {
-            val closeBtn = TextView(this).apply {
-                text = "Закрыть"
-                textSize = 14f
-                setTextColor(Color.parseColor("#A0A0AB"))
-                gravity = Gravity.CENTER
-                setPadding(0, 36, 0, 0)
-                setOnClickListener {
-                    authJob?.cancel()
-                    rootContainer.removeView(overlay)
-                    authOverlay = null
-                }
-            }
-            overlay.addView(closeBtn)
-        }
-
         authOverlay = overlay
-        rootContainer.addView(overlay, FrameLayout.LayoutParams(-1, -1))
+        outerRoot.addView(overlay, FrameLayout.LayoutParams(-1, -1))
     }
 
     override fun onPause() {
@@ -414,7 +849,15 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (currentPosition >= 0) postEnterTimeMs = SystemClock.elapsedRealtime()
+        if (mainPager.currentItem == 1 && currentPosition >= 0) {
+            postEnterTimeMs = SystemClock.elapsedRealtime()
+        }
+    }
+
+    private fun hideKeyboard() {
+        val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+        val token = currentFocus?.windowToken ?: outerRoot.windowToken
+        imm?.hideSoftInputFromWindow(token, 0)
     }
 
     private fun evaluateEngagement() {
@@ -422,7 +865,7 @@ class MainActivity : AppCompatActivity() {
         val elapsedMs = SystemClock.elapsedRealtime() - postEnterTimeMs
         val post = posts[currentPosition]
         repo.seenPostIds.add(post.id)
-        if (post.isLiked) return
+        if (post.isLiked || post.isDisliked) return
 
         val delta = when {
             elapsedMs < 1500L -> -2
@@ -436,9 +879,34 @@ class MainActivity : AppCompatActivity() {
     private fun toggleLike(post: PostItem, position: Int, forceLike: Boolean) {
         if (position == RecyclerView.NO_POSITION) return
         if (forceLike && post.isLiked) return
-        post.isLiked = if (forceLike) true else !post.isLiked
-        adapter.notifyItemChanged(position, "LIKE_UPDATE")
+
+        val turningOn = if (forceLike) true else !post.isLiked
+        if (turningOn && post.isDisliked) {
+            post.isDisliked = false
+            repo.updateTagWeights(post.tags, 6)
+            repo.updateOwnerWeight(post.owner, 3)
+        }
+
+        post.isLiked = turningOn
+        adapter.notifyItemChanged(position, "REACTION_UPDATE")
         repo.updateTagWeights(post.tags, if (post.isLiked) 5 else -4)
+        repo.updateOwnerWeight(post.owner, if (post.isLiked) 2 else -2)
+    }
+
+    private fun toggleDislike(post: PostItem, position: Int) {
+        if (position == RecyclerView.NO_POSITION) return
+
+        val turningOn = !post.isDisliked
+        if (turningOn && post.isLiked) {
+            post.isLiked = false
+            repo.updateTagWeights(post.tags, -5)
+            repo.updateOwnerWeight(post.owner, -2)
+        }
+
+        post.isDisliked = turningOn
+        adapter.notifyItemChanged(position, "REACTION_UPDATE")
+        repo.updateTagWeights(post.tags, if (post.isDisliked) -6 else 6)
+        repo.updateOwnerWeight(post.owner, if (post.isDisliked) -3 else 3)
     }
 
     private fun formatErrorMessage(e: Throwable): String {
@@ -461,13 +929,23 @@ class MainActivity : AppCompatActivity() {
         errorStateLayout.visibility = View.GONE
         if (posts.isEmpty()) loaderView.visibility = View.VISIBLE
 
+        val querySnapshot = currentSearchQuery
+        val isInitialPage = posts.isEmpty()
+
         loadJob = lifecycleScope.launch(Dispatchers.IO) {
             try {
                 val existingIds = posts.map { it.id }.toSet()
-                val newItems = repo.loadPosts(userId, apiKey, currentSearchQuery, existingIds)
+                val newItems = repo.loadPosts(userId, apiKey, querySnapshot, existingIds)
+                if (newItems.isNotEmpty() && querySnapshot.isNotEmpty() && isInitialPage) {
+                    repo.recordSearchInterest(querySnapshot)
+                    repo.addSearchHistory(querySnapshot)
+                }
                 withContext(Dispatchers.Main) {
                     loaderView.visibility = View.GONE
                     isLoading = false
+                    if (querySnapshot.isNotEmpty() && newItems.isNotEmpty() && isInitialPage) {
+                        refreshSearchHistoryUi()
+                    }
                     if (newItems.isNotEmpty()) {
                         val start = posts.size
                         posts.addAll(newItems)
@@ -504,6 +982,8 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 repo.saveImageToGallery(post)
+                repo.updateTagWeights(post.tags, 8)
+                repo.updateOwnerWeight(post.owner, 3)
                 withContext(Dispatchers.Main) {
                     Toast.makeText(this@MainActivity, "Сохранено в Pictures/PickMe ✅", Toast.LENGTH_SHORT).show()
                 }
