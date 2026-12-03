@@ -25,6 +25,7 @@ import coil.decode.ImageDecoderDecoder
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
@@ -60,6 +61,9 @@ class MainActivity : AppCompatActivity() {
     private val navIcons = mutableListOf<TextView>()
     private val navLabels = mutableListOf<TextView>()
     private var authOverlay: LinearLayout? = null
+    private var startupSplashOverlay: LinearLayout? = null
+    private var isSplashActive = false
+    private var splashTimeoutJob: Job? = null
 
     private val feedPosts = mutableListOf<PostItem>()
     private val searchPosts = mutableListOf<PostItem>()
@@ -141,7 +145,9 @@ class MainActivity : AppCompatActivity() {
                 super.onPageSelected(position)
                 updateBottomBarSelection(position)
                 if (position == 1) {
-                    if (currentPosition >= 0) postEnterTimeMs = SystemClock.elapsedRealtime()
+                    if (!isSplashActive && currentPosition >= 0) {
+                        postEnterTimeMs = SystemClock.elapsedRealtime()
+                    }
                 } else {
                     evaluateEngagement()
                     postEnterTimeMs = 0L
@@ -161,7 +167,7 @@ class MainActivity : AppCompatActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (authOverlay != null) return
+                if (authOverlay != null || isSplashActive) return
                 if (mainPager.currentItem == 0 && currentSearchQuery.isNotEmpty()) {
                     clearSearch()
                 } else if (mainPager.currentItem != 1) {
@@ -177,13 +183,95 @@ class MainActivity : AppCompatActivity() {
         if (prefs.getString("api_key", "").isNullOrEmpty() || prefs.getString("user_id", "").isNullOrEmpty()) {
             showInitialAuthOverlay()
         } else {
+            showStartupSplash()
             loadMoreFeed()
         }
     }
 
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun showStartupSplash() {
+        if (startupSplashOverlay != null) return
+        isSplashActive = true
+
+        val splash = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.parseColor("#0D0D10"))
+            isClickable = true
+            isFocusable = true
+        }
+
+        val iconSize = dp(120)
+        val iconView = ImageView(this).apply {
+            setImageResource(R.drawable.ic_app_logo)
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = GradientDrawable().apply {
+                cornerRadius = dp(28).toFloat()
+                setColor(Color.parseColor("#E1839D"))
+            }
+            clipToOutline = true
+            layoutParams = LinearLayout.LayoutParams(iconSize, iconSize).apply {
+                setMargins(0, 0, 0, dp(20))
+            }
+        }
+
+        val titleView = TextView(this).apply {
+            text = "PickMe"
+            textSize = 28f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+        }
+
+        val spinner = ProgressBar(this).apply {
+            alpha = 0.75f
+            layoutParams = LinearLayout.LayoutParams(-2, -2).apply {
+                setMargins(0, dp(28), 0, 0)
+            }
+        }
+
+        splash.addView(iconView)
+        splash.addView(titleView)
+        splash.addView(spinner)
+
+        startupSplashOverlay = splash
+        outerRoot.addView(splash, FrameLayout.LayoutParams(-1, -1))
+
+        splashTimeoutJob?.cancel()
+        splashTimeoutJob = lifecycleScope.launch {
+            delay(12000L)
+            dismissStartupSplash()
+        }
+    }
+
+    private fun dismissStartupSplash() {
+        if (!isSplashActive) return
+        isSplashActive = false
+        splashTimeoutJob?.cancel()
+        splashTimeoutJob = null
+
+        val splash = startupSplashOverlay ?: return
+        if (mainPager.currentItem == 1 && currentPosition >= 0) {
+            postEnterTimeMs = SystemClock.elapsedRealtime()
+        }
+
+        splash.animate()
+            .alpha(0f)
+            .setDuration(260)
+            .withEndAction {
+                outerRoot.removeView(splash)
+                if (startupSplashOverlay === splash) {
+                    startupSplashOverlay = null
+                }
+            }
+            .start()
+    }
+
     private fun createFeedAdapter(
         items: MutableList<PostItem>,
-        adapterProvider: () -> FeedAdapter
+        adapterProvider: () -> FeedAdapter,
+        onFirstImageReady: (() -> Unit)? = null
     ): FeedAdapter {
         return FeedAdapter(
             items = items,
@@ -191,7 +279,8 @@ class MainActivity : AppCompatActivity() {
             onLikeClick = { post, pos -> toggleLike(adapterProvider(), post, pos, forceLike = false) },
             onDoubleTapLike = { post, pos -> if (!post.isLiked) toggleLike(adapterProvider(), post, pos, forceLike = true) },
             onDislikeClick = { post, pos -> toggleDislike(adapterProvider(), post, pos) },
-            onSaveClick = { post -> downloadPost(post) }
+            onSaveClick = { post -> downloadPost(post) },
+            onFirstImageReady = onFirstImageReady
         )
     }
 
@@ -252,7 +341,11 @@ class MainActivity : AppCompatActivity() {
             offscreenPageLimit = 2
         }
 
-        feedAdapter = createFeedAdapter(feedPosts) { feedAdapter }
+        feedAdapter = createFeedAdapter(
+            items = feedPosts,
+            adapterProvider = { feedAdapter },
+            onFirstImageReady = { dismissStartupSplash() }
+        )
         feedViewPager.adapter = feedAdapter
 
         feedViewPager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
@@ -260,7 +353,7 @@ class MainActivity : AppCompatActivity() {
                 super.onPageSelected(position)
                 evaluateEngagement()
                 currentPosition = position
-                postEnterTimeMs = SystemClock.elapsedRealtime()
+                postEnterTimeMs = if (isSplashActive) 0L else SystemClock.elapsedRealtime()
                 if (position >= feedPosts.size - 5 && !isFeedLoading) loadMoreFeed()
             }
         })
@@ -414,7 +507,7 @@ class MainActivity : AppCompatActivity() {
             offscreenPageLimit = 2
         }
 
-        searchAdapter = createFeedAdapter(searchPosts) { searchAdapter }
+        searchAdapter = createFeedAdapter(searchPosts, { searchAdapter })
         searchViewPager.adapter = searchAdapter
 
         searchViewPager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
@@ -915,7 +1008,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (mainPager.currentItem == 1 && currentPosition >= 0) {
+        if (!isSplashActive && mainPager.currentItem == 1 && currentPosition >= 0) {
             postEnterTimeMs = SystemClock.elapsedRealtime()
         }
     }
@@ -992,7 +1085,8 @@ class MainActivity : AppCompatActivity() {
             loader = feedLoaderView,
             errorViews = feedErrorViews,
             query = "",
-            setLoading = { isFeedLoading = it }
+            setLoading = { isFeedLoading = it },
+            onEmptyOrError = { dismissStartupSplash() }
         )
     }
 
@@ -1017,16 +1111,20 @@ class MainActivity : AppCompatActivity() {
         errorViews: FeedErrorViews,
         query: String,
         setLoading: (Boolean) -> Unit,
-        onInitialSearchSuccess: (() -> Unit)? = null
+        onInitialSearchSuccess: (() -> Unit)? = null,
+        onEmptyOrError: (() -> Unit)? = null
     ): Job? {
         val prefs = repo.getPrefs()
         val userId = prefs.getString("user_id", "") ?: ""
         val apiKey = prefs.getString("api_key", "") ?: ""
-        if (userId.isEmpty() || apiKey.isEmpty()) return null
+        if (userId.isEmpty() || apiKey.isEmpty()) {
+            onEmptyOrError?.invoke()
+            return null
+        }
 
         setLoading(true)
         errorViews.container.visibility = View.GONE
-        if (items.isEmpty()) loader.visibility = View.VISIBLE
+        if (items.isEmpty() && !isSplashActive) loader.visibility = View.VISIBLE
 
         val isInitialPage = items.isEmpty()
 
@@ -1049,6 +1147,7 @@ class MainActivity : AppCompatActivity() {
                         items.addAll(newItems)
                         targetAdapter.notifyItemRangeInserted(start, newItems.size)
                     } else if (items.isEmpty()) {
+                        onEmptyOrError?.invoke()
                         errorViews.titleText.text = "Ничего не найдено"
                         errorViews.actionBtn.text = "Обновить"
                         errorViews.settingsBtn.visibility = View.GONE
@@ -1063,6 +1162,7 @@ class MainActivity : AppCompatActivity() {
                     setLoading(false)
                     val message = formatErrorMessage(e)
                     if (items.isEmpty()) {
+                        onEmptyOrError?.invoke()
                         errorViews.titleText.text = message
                         errorViews.actionBtn.text = "Повторить"
                         errorViews.settingsBtn.visibility = if (e is AuthException) View.VISIBLE else View.GONE

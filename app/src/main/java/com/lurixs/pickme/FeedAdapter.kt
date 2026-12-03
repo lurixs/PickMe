@@ -21,7 +21,8 @@ class FeedAdapter(
     private val onLikeClick: (PostItem, Int) -> Unit,
     private val onDoubleTapLike: (PostItem, Int) -> Unit,
     private val onDislikeClick: (PostItem, Int) -> Unit,
-    private val onSaveClick: (PostItem) -> Unit
+    private val onSaveClick: (PostItem) -> Unit,
+    private val onFirstImageReady: (() -> Unit)? = null
 ) : RecyclerView.Adapter<FeedAdapter.PostViewHolder>() {
 
     class PostViewHolder(
@@ -186,6 +187,12 @@ class FeedAdapter(
         val urlToLoad = if (item.fileUrl.endsWith(".gif", ignoreCase = true)) item.fileUrl else item.sampleUrl
         holder.imageView.load(urlToLoad, imageLoader) {
             crossfade(false)
+            if (position == 0 && onFirstImageReady != null) {
+                listener(
+                    onSuccess = { _, _ -> onFirstImageReady.invoke() },
+                    onError = { _, _ -> onFirstImageReady.invoke() }
+                )
+            }
         }
 
         holder.tagsText.text = item.tags.take(8).joinToString("  ") { "#$it" }
