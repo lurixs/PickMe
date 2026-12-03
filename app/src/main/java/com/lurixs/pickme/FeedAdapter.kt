@@ -29,14 +29,17 @@ class FeedAdapter(
         val container: FrameLayout,
         val imageView: ImageView,
         val tagsText: TextView,
-        val likeBtn: TextView,
-        val dislikeBtn: TextView,
+        val likeBtn: ImageView,
+        val dislikeBtn: ImageView,
         val dislikeBg: GradientDrawable,
-        val saveBtn: TextView
+        val saveBtn: ImageView
     ) : RecyclerView.ViewHolder(container)
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): PostViewHolder {
         val context = parent.context
+        val density = context.resources.displayMetrics.density
+        fun dp(value: Int): Int = (value * density).toInt()
+
         val container = FrameLayout(context).apply {
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -65,7 +68,7 @@ class FeedAdapter(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.BOTTOM or Gravity.START
         ).apply {
-            setMargins(36, 0, 180, 40)
+            setMargins(dp(16), 0, dp(16), dp(16))
         }
         container.addView(tagsText, tagsParams)
 
@@ -74,27 +77,28 @@ class FeedAdapter(
             gravity = Gravity.CENTER_HORIZONTAL
         }
 
-        fun createCircleButton(iconText: String): Pair<TextView, GradientDrawable> {
+        val btnSize = dp(48)
+        val btnPad = dp(12)
+        fun createCircleButton(iconRes: Int): Pair<ImageView, GradientDrawable> {
             val bg = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.parseColor("#66000000"))
             }
-            val btn = TextView(context).apply {
-                text = iconText
-                textSize = 24f
-                gravity = Gravity.CENTER
-                setTextColor(Color.WHITE)
+            val btn = ImageView(context).apply {
+                setImageResource(iconRes)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setPadding(btnPad, btnPad, btnPad, btnPad)
                 background = bg
-                layoutParams = LinearLayout.LayoutParams(130, 130).apply {
-                    setMargins(0, 14, 0, 14)
+                layoutParams = LinearLayout.LayoutParams(btnSize, btnSize).apply {
+                    setMargins(0, dp(6), 0, dp(6))
                 }
             }
             return btn to bg
         }
 
-        val (likeBtn, _) = createCircleButton("🤍")
-        val (dislikeBtn, dislikeBg) = createCircleButton("👎")
-        val (saveBtn, _) = createCircleButton("⬇️")
+        val (likeBtn, _) = createCircleButton(R.drawable.ic_heart_outline)
+        val (dislikeBtn, dislikeBg) = createCircleButton(R.drawable.ic_thumb_down)
+        val (saveBtn, _) = createCircleButton(R.drawable.ic_download)
 
         rightPanel.addView(likeBtn)
         rightPanel.addView(dislikeBtn)
@@ -105,7 +109,7 @@ class FeedAdapter(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.BOTTOM or Gravity.END
         ).apply {
-            setMargins(0, 0, 28, 44)
+            setMargins(0, 0, dp(12), dp(72))
         }
         container.addView(rightPanel, panelParams)
 
@@ -117,7 +121,7 @@ class FeedAdapter(
             override fun onDoubleTap(e: MotionEvent): Boolean {
                 val pos = holder.adapterPosition
                 if (pos != RecyclerView.NO_POSITION) {
-                    showHeartBurst(container, e.x, e.y)
+                    showHeartBurst(container, e.x, e.y, dp(88), dp(32).toFloat())
                     onDoubleTapLike(items[pos], pos)
                 }
                 return true
@@ -132,14 +136,12 @@ class FeedAdapter(
         return holder
     }
 
-    private fun showHeartBurst(container: FrameLayout, x: Float, y: Float) {
-        val heart = TextView(container.context).apply {
-            text = "❤️"
-            textSize = 72f
-            gravity = Gravity.CENTER
+    private fun showHeartBurst(container: FrameLayout, x: Float, y: Float, size: Int, liftPx: Float) {
+        val heart = ImageView(container.context).apply {
+            setImageResource(R.drawable.ic_heart_filled)
+            scaleType = ImageView.ScaleType.FIT_CENTER
         }
 
-        val size = 240
         val params = FrameLayout.LayoutParams(size, size).apply {
             leftMargin = (x - size / 2f).toInt()
             topMargin = (y - size / 2f).toInt()
@@ -157,7 +159,7 @@ class FeedAdapter(
             .withEndAction {
                 heart.animate()
                     .alpha(0f)
-                    .translationYBy(-80f)
+                    .translationYBy(-liftPx)
                     .setDuration(350)
                     .withEndAction { container.removeView(heart) }
                     .start()
@@ -166,11 +168,13 @@ class FeedAdapter(
     }
 
     private fun bindReactionState(holder: PostViewHolder, item: PostItem) {
-        holder.likeBtn.text = if (item.isLiked) "❤️" else "🤍"
+        holder.likeBtn.setImageResource(
+            if (item.isLiked) R.drawable.ic_heart_filled else R.drawable.ic_heart_outline
+        )
         holder.dislikeBg.setColor(
             if (item.isDisliked) Color.parseColor("#CCFF2E63") else Color.parseColor("#66000000")
         )
-        holder.dislikeBtn.alpha = if (item.isDisliked) 1f else 0.85f
+        holder.dislikeBtn.alpha = if (item.isDisliked) 1f else 0.9f
     }
 
     override fun onBindViewHolder(holder: PostViewHolder, position: Int, payloads: MutableList<Any>) {

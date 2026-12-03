@@ -1,5 +1,6 @@
 package com.lurixs.pickme
 
+import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -8,6 +9,7 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.text.InputType
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
@@ -43,7 +45,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var feedErrorViews: FeedErrorViews
 
     private lateinit var searchInput: EditText
-    private lateinit var searchClearBtn: TextView
+    private lateinit var searchClearBtn: ImageView
     private lateinit var searchHistoryScroll: ScrollView
     private lateinit var recentSearchContainer: LinearLayout
     private lateinit var clearHistoryBtn: TextView
@@ -58,7 +60,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var accountStatusText: TextView
     private lateinit var accountSaveBtn: TextView
 
-    private val navIcons = mutableListOf<TextView>()
+    private val navIcons = mutableListOf<ImageView>()
     private val navLabels = mutableListOf<TextView>()
     private var authOverlay: LinearLayout? = null
     private var startupSplashOverlay: LinearLayout? = null
@@ -83,6 +85,45 @@ class MainActivity : AppCompatActivity() {
         val settingsBtn: TextView
     )
 
+    private class IntentionalSwipeWrapper(context: Context) : FrameLayout(context) {
+        private val verticalSlopPx = 12f * context.resources.displayMetrics.density
+        private val horizontalCheckPx = 16f * context.resources.displayMetrics.density
+        private var startX = 0f
+        private var startY = 0f
+        private var decided = false
+
+        override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = ev.rawX
+                    startY = ev.rawY
+                    decided = false
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (!decided) {
+                        val dx = abs(ev.rawX - startX)
+                        val dy = abs(ev.rawY - startY)
+                        if (dy > verticalSlopPx && dy > dx) {
+                            decided = true
+                            parent?.requestDisallowInterceptTouchEvent(true)
+                        } else if (dx > horizontalCheckPx) {
+                            decided = true
+                            if (dx <= dy * 1.6f) {
+                                parent?.requestDisallowInterceptTouchEvent(true)
+                            }
+                        }
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    decided = false
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                }
+            }
+            return super.dispatchTouchEvent(ev)
+        }
+    }
+
     private class MainPagerAdapter(private val pages: List<View>) :
         RecyclerView.Adapter<MainPagerAdapter.PageViewHolder>() {
 
@@ -93,12 +134,16 @@ class MainActivity : AppCompatActivity() {
         override fun getItemViewType(position: Int): Int = position
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): PageViewHolder {
-            val page = pages[viewType]
-            page.layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-            return PageViewHolder(page)
+            val wrapper = IntentionalSwipeWrapper(parent.context).apply {
+                layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+                val page = pages[viewType]
+                (page.parent as? ViewGroup)?.removeView(page)
+                addView(page, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+            }
+            return PageViewHolder(wrapper)
         }
 
         override fun onBindViewHolder(holder: PageViewHolder, position: Int) = Unit
@@ -136,6 +181,7 @@ class MainActivity : AppCompatActivity() {
             this.adapter = MainPagerAdapter(listOf(searchPage, feedPage, accountPage))
             setCurrentItem(1, false)
         }
+        configureIntentionalHorizontalSwipe(mainPager)
 
         val bottomBar = buildBottomBar()
         updateBottomBarSelection(1)
@@ -188,7 +234,30 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun configureIntentionalHorizontalSwipe(pager: ViewPager2) {
+        runCatching {
+            val rv = pager.getChildAt(0) as? RecyclerView ?: return
+            val field = RecyclerView::class.java.getDeclaredField("mTouchSlop")
+            field.isAccessible = true
+            field.setInt(rv, dp(36))
+        }
+    }
+
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun createAppLogoIcon(sizeDp: Int, radiusDp: Int): ImageView {
+        val sizePx = dp(sizeDp)
+        return ImageView(this).apply {
+            setImageResource(R.drawable.ic_app_logo)
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = GradientDrawable().apply {
+                cornerRadius = dp(radiusDp).toFloat()
+                setColor(Color.parseColor("#E1839D"))
+            }
+            clipToOutline = true
+            layoutParams = LinearLayout.LayoutParams(sizePx, sizePx)
+        }
+    }
 
     private fun showStartupSplash() {
         if (startupSplashOverlay != null) return
@@ -202,18 +271,8 @@ class MainActivity : AppCompatActivity() {
             isFocusable = true
         }
 
-        val iconSize = dp(120)
-        val iconView = ImageView(this).apply {
-            setImageResource(R.drawable.ic_app_logo)
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            background = GradientDrawable().apply {
-                cornerRadius = dp(28).toFloat()
-                setColor(Color.parseColor("#E1839D"))
-            }
-            clipToOutline = true
-            layoutParams = LinearLayout.LayoutParams(iconSize, iconSize).apply {
-                setMargins(0, 0, 0, dp(20))
-            }
+        val iconView = createAppLogoIcon(sizeDp = 120, radiusDp = 28).apply {
+            (layoutParams as LinearLayout.LayoutParams).setMargins(0, 0, 0, dp(20))
         }
 
         val titleView = TextView(this).apply {
@@ -378,7 +437,7 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.parseColor("#121218"))
-            setPadding(32, 56, 32, 20)
+            setPadding(dp(14), dp(22), dp(14), dp(10))
         }
 
         searchInput = EditText(this).apply {
@@ -388,13 +447,13 @@ class MainActivity : AppCompatActivity() {
             textSize = 15f
             setSingleLine(true)
             imeOptions = EditorInfo.IME_ACTION_SEARCH
-            setPadding(32, 24, 32, 24)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
             background = GradientDrawable().apply {
-                cornerRadius = 24f
+                cornerRadius = dp(12).toFloat()
                 setColor(Color.parseColor("#1C1C24"))
                 setStroke(2, Color.parseColor("#2E2E3A"))
             }
-            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(0, 0, 14, 0) }
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(0, 0, dp(8), 0) }
             setOnEditorActionListener { _, actionId, _ ->
                 if (actionId == EditorInfo.IME_ACTION_SEARCH) {
                     submitSearchFromInput()
@@ -411,27 +470,27 @@ class MainActivity : AppCompatActivity() {
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
-            setPadding(30, 24, 30, 24)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
             background = GradientDrawable().apply {
-                cornerRadius = 24f
+                cornerRadius = dp(12).toFloat()
                 setColor(Color.parseColor("#FF2E63"))
             }
             setOnClickListener { submitSearchFromInput() }
         }
 
-        searchClearBtn = TextView(this).apply {
-            text = "✕"
-            textSize = 16f
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            setPadding(24, 20, 24, 20)
+        val clearSize = dp(40)
+        val clearPad = dp(10)
+        searchClearBtn = ImageView(this).apply {
+            setImageResource(R.drawable.ic_close)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setPadding(clearPad, clearPad, clearPad, clearPad)
             visibility = View.GONE
             background = GradientDrawable().apply {
-                cornerRadius = 24f
+                cornerRadius = dp(12).toFloat()
                 setColor(Color.parseColor("#1C1C24"))
                 setStroke(2, Color.parseColor("#2E2E3A"))
             }
-            layoutParams = LinearLayout.LayoutParams(-2, -2).apply { setMargins(12, 0, 0, 0) }
+            layoutParams = LinearLayout.LayoutParams(clearSize, clearSize).apply { setMargins(dp(8), 0, 0, 0) }
             setOnClickListener { clearSearch() }
         }
 
@@ -589,22 +648,38 @@ class MainActivity : AppCompatActivity() {
         }
 
         for (item in history) {
-            val row = TextView(this).apply {
-                text = "🔍  $item"
-                textSize = 15f
-                setTextColor(Color.WHITE)
-                setPadding(36, 28, 36, 28)
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(14), dp(12), dp(14), dp(12))
                 background = GradientDrawable().apply {
-                    cornerRadius = 22f
+                    cornerRadius = dp(10).toFloat()
                     setColor(Color.parseColor("#16161D"))
                 }
-                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, 0, 0, 14) }
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, 0, 0, dp(6)) }
                 setOnClickListener {
                     searchInput.setText(item)
                     hideKeyboard()
                     startSearch(item)
                 }
             }
+
+            val icon = ImageView(this).apply {
+                setImageResource(R.drawable.ic_search)
+                setColorFilter(Color.parseColor("#8E8E99"))
+                layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply {
+                    setMargins(0, 0, dp(10), 0)
+                }
+            }
+
+            val label = TextView(this).apply {
+                text = item
+                textSize = 15f
+                setTextColor(Color.WHITE)
+            }
+
+            row.addView(icon)
+            row.addView(label)
             recentSearchContainer.addView(row)
         }
     }
@@ -781,35 +856,35 @@ class MainActivity : AppCompatActivity() {
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(Color.parseColor("#121218"))
-            setPadding(0, 14, 0, 18)
+            setPadding(0, dp(7), 0, dp(9))
         }
 
         val tabs = listOf(
-            "🔍" to "Поиск",
-            "🔥" to "Лента",
-            "👤" to "Аккаунт"
+            R.drawable.ic_search to "Поиск",
+            R.drawable.ic_feed to "Лента",
+            R.drawable.ic_person to "Аккаунт"
         )
 
         navIcons.clear()
         navLabels.clear()
 
-        tabs.forEachIndexed { index, (icon, label) ->
-            val iconView = TextView(this).apply {
-                text = icon
-                textSize = 18f
-                gravity = Gravity.CENTER
+        tabs.forEachIndexed { index, (iconRes, label) ->
+            val iconView = ImageView(this).apply {
+                setImageResource(iconRes)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                layoutParams = LinearLayout.LayoutParams(dp(22), dp(22))
             }
             val labelView = TextView(this).apply {
                 text = label
                 textSize = 12f
                 gravity = Gravity.CENTER
-                setPadding(0, 4, 0, 0)
+                setPadding(0, dp(3), 0, 0)
             }
             val item = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
                 layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
-                setPadding(0, 8, 0, 8)
+                setPadding(0, dp(4), 0, dp(4))
                 addView(iconView)
                 addView(labelView)
                 setOnClickListener { navigateToTab(index) }
@@ -824,13 +899,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateBottomBarSelection(selectedIndex: Int) {
+        val activeColor = Color.parseColor("#FF2E63")
+        val inactiveColor = Color.parseColor("#8E8E99")
         navLabels.forEachIndexed { index, label ->
             val isSelected = index == selectedIndex
-            label.setTextColor(
-                if (isSelected) Color.parseColor("#FF2E63") else Color.parseColor("#8E8E99")
-            )
+            val color = if (isSelected) activeColor else inactiveColor
+            label.setTextColor(color)
             label.typeface = if (isSelected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
-            navIcons[index].alpha = if (isSelected) 1f else 0.55f
+            navIcons[index].setColorFilter(color)
+            navIcons[index].alpha = if (isSelected) 1f else 0.75f
         }
     }
 
@@ -838,22 +915,33 @@ class MainActivity : AppCompatActivity() {
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(40, 72, 32, 20)
+            setPadding(dp(16), dp(28), dp(16), dp(8))
         }
 
-        val appTitle = TextView(this).apply {
-            text = "PickMe"
-            textSize = 24f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE)
-            setShadowLayer(6f, 1f, 2f, Color.BLACK)
-            setPadding(0, 4, 24, 4)
+        val logoRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(4), dp(12), dp(4))
             isClickable = true
             isFocusable = true
             setOnClickListener { resetAndReloadFeed() }
         }
 
-        topBar.addView(appTitle)
+        val miniLogo = createAppLogoIcon(sizeDp = 32, radiusDp = 9).apply {
+            (layoutParams as LinearLayout.LayoutParams).setMargins(0, 0, dp(10), 0)
+        }
+
+        val appTitle = TextView(this).apply {
+            text = "PickMe"
+            textSize = 22f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            setShadowLayer(6f, 1f, 2f, Color.BLACK)
+        }
+
+        logoRow.addView(miniLogo)
+        logoRow.addView(appTitle)
+        topBar.addView(logoRow)
         parent.addView(topBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
     }
 
@@ -1183,7 +1271,7 @@ class MainActivity : AppCompatActivity() {
                 repo.updateTagWeights(post.tags, 8)
                 repo.updateOwnerWeight(post.owner, 3)
                 withContext(Dispatchers.Main) {
-                    Toast.makeText(this@MainActivity, "Сохранено в Pictures/PickMe ✅", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@MainActivity, "Сохранено в Pictures/PickMe", Toast.LENGTH_SHORT).show()
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
