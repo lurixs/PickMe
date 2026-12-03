@@ -21,7 +21,7 @@ class FeedAdapter(
     private val onLikeClick: (PostItem, Int) -> Unit,
     private val onDoubleTapLike: (PostItem, Int) -> Unit,
     private val onDislikeClick: (PostItem, Int) -> Unit,
-    private val onSaveClick: (PostItem) -> Unit,
+    private val onSaveClick: (PostItem, Int) -> Unit,
     private val onFirstImageReady: (() -> Unit)? = null
 ) : RecyclerView.Adapter<FeedAdapter.PostViewHolder>() {
 
@@ -32,7 +32,8 @@ class FeedAdapter(
         val likeBtn: ImageView,
         val dislikeBtn: ImageView,
         val dislikeBg: GradientDrawable,
-        val saveBtn: ImageView
+        val saveBtn: ImageView,
+        val saveBg: GradientDrawable
     ) : RecyclerView.ViewHolder(container)
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): PostViewHolder {
@@ -98,7 +99,7 @@ class FeedAdapter(
 
         val (likeBtn, _) = createCircleButton(R.drawable.ic_heart_outline)
         val (dislikeBtn, dislikeBg) = createCircleButton(R.drawable.ic_thumb_down)
-        val (saveBtn, _) = createCircleButton(R.drawable.ic_download)
+        val (saveBtn, saveBg) = createCircleButton(R.drawable.ic_download)
 
         rightPanel.addView(likeBtn)
         rightPanel.addView(dislikeBtn)
@@ -113,7 +114,7 @@ class FeedAdapter(
         }
         container.addView(rightPanel, panelParams)
 
-        val holder = PostViewHolder(container, imageView, tagsText, likeBtn, dislikeBtn, dislikeBg, saveBtn)
+        val holder = PostViewHolder(container, imageView, tagsText, likeBtn, dislikeBtn, dislikeBg, saveBtn, saveBg)
 
         val gestureDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
             override fun onDown(e: MotionEvent): Boolean = true
@@ -175,6 +176,10 @@ class FeedAdapter(
             if (item.isDisliked) Color.parseColor("#CCFF2E63") else Color.parseColor("#66000000")
         )
         holder.dislikeBtn.alpha = if (item.isDisliked) 1f else 0.9f
+        holder.saveBg.setColor(
+            if (item.isDownloaded) Color.parseColor("#CCFF2E63") else Color.parseColor("#66000000")
+        )
+        holder.saveBtn.alpha = if (item.isDownloaded) 1f else 0.9f
     }
 
     override fun onBindViewHolder(holder: PostViewHolder, position: Int, payloads: MutableList<Any>) {
@@ -204,7 +209,7 @@ class FeedAdapter(
 
         holder.likeBtn.setOnClickListener { onLikeClick(item, holder.adapterPosition) }
         holder.dislikeBtn.setOnClickListener { onDislikeClick(item, holder.adapterPosition) }
-        holder.saveBtn.setOnClickListener { onSaveClick(item) }
+        holder.saveBtn.setOnClickListener { onSaveClick(item, holder.adapterPosition) }
     }
 
     override fun getItemCount(): Int = items.size

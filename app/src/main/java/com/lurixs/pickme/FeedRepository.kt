@@ -30,7 +30,8 @@ data class PostItem(
     val tags: List<String>,
     val owner: String,
     var isLiked: Boolean = false,
-    var isDisliked: Boolean = false
+    var isDisliked: Boolean = false,
+    var isDownloaded: Boolean = false
 )
 
 class FeedRepository(private val context: Context) {
@@ -94,7 +95,11 @@ class FeedRepository(private val context: Context) {
     fun updateTagWeights(tags: List<String>, delta: Int) {
         val prefs = getPrefs()
         val editor = prefs.edit()
-        val meaningfulTags = tags.filter { it.length > 2 && it !in genericTags }
+        val meaningfulTags = tags.filter {
+            it.length > 2 &&
+                it !in genericTags &&
+                !(delta > 0 && it.startsWith("ai_", ignoreCase = true))
+        }
         val targetTags = if (meaningfulTags.size > 12) meaningfulTags.shuffled().take(12) else meaningfulTags
 
         for (tag in targetTags) {
@@ -121,7 +126,8 @@ class FeedRepository(private val context: Context) {
         return getPrefs().all
             .mapNotNull { (key, value) ->
                 if (key.startsWith("tag_score_") && value is Int && value > 0) {
-                    key.removePrefix("tag_score_") to value
+                    val tag = key.removePrefix("tag_score_")
+                    if (!tag.startsWith("ai_", ignoreCase = true)) tag to value else null
                 } else null
             }
             .sortedByDescending { it.second }
@@ -195,7 +201,9 @@ class FeedRepository(private val context: Context) {
                 if (clean.length > 2 && clean !in genericTags) negativeTags.add(clean)
             } else {
                 val clean = token.lowercase()
-                if (clean.length > 2 && clean !in genericTags) positiveTags.add(clean)
+                if (clean.length > 2 && clean !in genericTags && !clean.startsWith("ai_")) {
+                    positiveTags.add(clean)
+                }
             }
         }
 
@@ -235,26 +243,40 @@ class FeedRepository(private val context: Context) {
         editor.apply()
     }
 
-    fun getLikedPosts(): List<PostItem> = readPostList("liked_posts.json")
+    fun getLikedPosts(): List<PostItem> {
+        val downloadedIds = getDownloadedIds()
+        return readPostList("liked_posts.json").map {
+            it.copy(isLiked = true, isDownloaded = it.id in downloadedIds)
+        }
+    }
 
-    fun getLikedIds(): Set<Long> = getLikedPosts().map { it.id }.toSet()
+    fun getLikedIds(): Set<Long> = readPostList("liked_posts.json").map { it.id }.toSet()
 
     fun addLikedPost(post: PostItem) {
-        val current = getLikedPosts().filterNot { it.id == post.id }.toMutableList()
+        val current = readPostList("liked_posts.json").filterNot { it.id == post.id }.toMutableList()
         current.add(0, post.copy(isLiked = true, isDisliked = false))
         writePostList("liked_posts.json", current.take(300))
     }
 
     fun removeLikedPost(postId: Long) {
-        val current = getLikedPosts().filterNot { it.id == postId }
+        val current = readPostList("liked_posts.json").filterNot { it.id == postId }
         writePostList("liked_posts.json", current)
     }
 
-    fun getDownloadedPosts(): List<PostItem> = readPostList("downloaded_posts.json")
+    fun getDownloadedPosts(): List<PostItem> {
+        val likedIds = getLikedIds()
+        return readPostList("downloaded_posts.json").map {
+            it.copy(isLiked = it.id in likedIds, isDownloaded = true)
+        }
+    }
+
+    fun getDownloadedIds(): Set<Long> = readPostList("downloaded_posts.json").map { it.id }.toSet()
+
+    fun isPostDownloaded(postId: Long): Boolean = postId in getDownloadedIds()
 
     fun addDownloadedPost(post: PostItem) {
-        val current = getDownloadedPosts().filterNot { it.id == post.id }.toMutableList()
-        current.add(0, post.copy())
+        val current = readPostList("downloaded_posts.json").filterNot { it.id == post.id }.toMutableList()
+        current.add(0, post.copy(isDownloaded = true))
         writePostList("downloaded_posts.json", current.take(300))
     }
 
@@ -274,7 +296,8 @@ class FeedRepository(private val context: Context) {
                     tags = tags,
                     owner = obj.optString("owner", "unknown"),
                     isLiked = obj.optBoolean("isLiked", false),
-                    isDisliked = false
+                    isDisliked = false,
+                    isDownloaded = obj.optBoolean("isDownloaded", false)
                 )
             }
         }.getOrDefault(emptyList())
@@ -290,6 +313,7 @@ class FeedRepository(private val context: Context) {
                     put("sampleUrl", post.sampleUrl)
                     put("owner", post.owner)
                     put("isLiked", post.isLiked)
+                    put("isDownloaded", post.isDownloaded)
                     put("tags", JSONArray(post.tags))
                 }
                 arr.put(obj)
@@ -304,7 +328,9 @@ class FeedRepository(private val context: Context) {
         for ((key, value) in getPrefs().all) {
             if (key.startsWith("tag_score_") && value is Int && value > 0) {
                 val tag = key.removePrefix("tag_score_")
-                if (tag !in banned) positiveTags.add(tag to value)
+                if (tag !in banned && !tag.startsWith("ai_", ignoreCase = true)) {
+                    positiveTags.add(tag to value)
+                }
             }
         }
         if (positiveTags.isEmpty()) return emptyList()
@@ -410,6 +436,7 @@ class FeedRepository(private val context: Context) {
         val encodedTags = URLEncoder.encode(allTags.joinToString(" "), "UTF-8")
         val initialPid = if (ignoreSeen) Random.nextInt(0, 15) else if (targetTag != null) Random.nextInt(0, 25) else Random.nextInt(0, 60)
         val likedIds = getLikedIds()
+        val downloadedIds = getDownloadedIds()
 
         fun requestCandidates(pid: Int): MutableList<PostItem> {
             val urlString =
@@ -440,7 +467,8 @@ class FeedRepository(private val context: Context) {
                             sampleUrl = sampleUrl,
                             tags = tagsRaw.split(" ").filter { it.isNotBlank() },
                             owner = owner,
-                            isLiked = id in likedIds
+                            isLiked = id in likedIds,
+                            isDownloaded = id in downloadedIds
                         )
                     )
                 }
@@ -458,7 +486,9 @@ class FeedRepository(private val context: Context) {
         val scoredCandidates = candidates.map { item ->
             var score = 0
             for (tag in item.tags) {
-                score += (allPrefs["tag_score_$tag"] as? Int) ?: 0
+                val tagScore = (allPrefs["tag_score_$tag"] as? Int) ?: 0
+                if (tag.startsWith("ai_", ignoreCase = true) && tagScore > 0) continue
+                score += tagScore
             }
             score += ((allPrefs["owner_score_${item.owner}"] as? Int) ?: 0) * 2
             score += Random.nextInt(-6, 7)
@@ -561,7 +591,7 @@ class FeedRepository(private val context: Context) {
             lower.contains("credential")
     }
 
-    fun saveImageToGallery(post: PostItem) {
+    fun saveImageToGallery(post: PostItem, onProgress: (Int) -> Unit) {
         val connection = (URL(post.fileUrl).openConnection() as HttpURLConnection).apply {
             setRequestProperty("User-Agent", "PickMeAndroidApp/1.0")
             connectTimeout = 15000
@@ -574,6 +604,7 @@ class FeedRepository(private val context: Context) {
                 throw ApiException("Не удалось скачать файл (HTTP $code)")
             }
 
+            val totalBytes = connection.contentLengthLong
             val ext = post.fileUrl.substringBefore('?').substringAfterLast('.', "jpg").lowercase()
             val mimeType = when (ext) {
                 "png" -> "image/png"
@@ -593,9 +624,27 @@ class FeedRepository(private val context: Context) {
             val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
                 ?: throw Exception("Не удалось создать файл")
 
+            onProgress(0)
             connection.inputStream.use { input ->
                 context.contentResolver.openOutputStream(uri)?.use { out ->
-                    input.copyTo(out)
+                    val buffer = ByteArray(8192)
+                    var bytesCopied = 0L
+                    var lastPercent = 0
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read == -1) break
+                        out.write(buffer, 0, read)
+                        bytesCopied += read
+                        val percent = if (totalBytes > 0L) {
+                            ((bytesCopied * 100L) / totalBytes).toInt().coerceIn(0, 99)
+                        } else {
+                            ((bytesCopied / 32768L).toInt() * 5).coerceIn(5, 90)
+                        }
+                        if (percent != lastPercent) {
+                            lastPercent = percent
+                            onProgress(percent)
+                        }
+                    }
                 } ?: throw Exception("Не удалось открыть файл для записи")
             }
 
@@ -604,6 +653,7 @@ class FeedRepository(private val context: Context) {
                 values.put(MediaStore.Images.Media.IS_PENDING, 0)
                 context.contentResolver.update(uri, values, null, null)
             }
+            onProgress(100)
         } catch (e: ApiException) {
             throw e
         } catch (e: SocketTimeoutException) {

@@ -19,6 +19,8 @@ import android.widget.*
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.coordinatorlayout.widget.CoordinatorLayout
+import androidx.core.widget.NestedScrollView
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -26,6 +28,7 @@ import androidx.viewpager2.widget.ViewPager2
 import coil.ImageLoader
 import coil.decode.GifDecoder
 import coil.decode.ImageDecoderDecoder
+import com.google.android.material.appbar.AppBarLayout
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -40,6 +43,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var imageLoader: ImageLoader
     private lateinit var outerRoot: FrameLayout
     private lateinit var mainPager: ViewPager2
+    private lateinit var bottomBar: LinearLayout
+
+    private lateinit var downloadProgressOverlay: LinearLayout
+    private lateinit var downloadPercentText: TextView
+    private lateinit var downloadTrack: FrameLayout
+    private lateinit var downloadFillView: View
+    private var downloadHideJob: Job? = null
+    private val downloadingIds = mutableSetOf<Long>()
 
     private lateinit var feedViewPager: ViewPager2
     private lateinit var feedAdapter: FeedAdapter
@@ -57,6 +68,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var searchLoaderView: ProgressBar
     private lateinit var searchErrorViews: FeedErrorViews
 
+    private lateinit var accountAppBar: AppBarLayout
     private lateinit var accountUserIdLabel: TextView
     private lateinit var accountStatusBadge: TextView
     private lateinit var statViewsValue: TextView
@@ -71,7 +83,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var downloadsGridRecycler: RecyclerView
     private lateinit var downloadsEmptyText: TextView
     private lateinit var downloadsGridAdapter: PostGridAdapter
-    private lateinit var tastesScrollView: ScrollView
+    private lateinit var tastesScrollView: NestedScrollView
     private lateinit var topTagsContainer: LinearLayout
     private lateinit var topOwnersContainer: LinearLayout
     private lateinit var blacklistContainer: LinearLayout
@@ -211,7 +223,7 @@ class MainActivity : AppCompatActivity() {
         }
         configureIntentionalHorizontalSwipe(mainPager)
 
-        val bottomBar = buildBottomBar()
+        bottomBar = buildBottomBar()
         updateBottomBarSelection(1)
 
         mainPager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
@@ -239,6 +251,8 @@ class MainActivity : AppCompatActivity() {
         mainLayout.addView(mainPager, LinearLayout.LayoutParams(-1, 0, 1f))
         mainLayout.addView(bottomBar, LinearLayout.LayoutParams(-1, -2))
         outerRoot.addView(mainLayout, FrameLayout.LayoutParams(-1, -1))
+
+        buildDownloadProgressOverlay()
 
         setContentView(outerRoot)
 
@@ -273,6 +287,89 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun buildDownloadProgressOverlay() {
+        downloadProgressOverlay = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(0, dp(4), 0, 0)
+        }
+
+        downloadPercentText = TextView(this).apply {
+            text = "0%"
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#E1839D"))
+            gravity = Gravity.END
+            setShadowLayer(4f, 0f, 1f, Color.BLACK)
+            setPadding(0, 0, dp(12), dp(3))
+            layoutParams = LinearLayout.LayoutParams(-1, -2)
+        }
+
+        downloadTrack = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#33FFFFFF"))
+            layoutParams = LinearLayout.LayoutParams(-1, dp(3))
+        }
+
+        downloadFillView = View(this).apply {
+            setBackgroundColor(Color.parseColor("#E1839D"))
+        }
+        downloadTrack.addView(downloadFillView, FrameLayout.LayoutParams(0, FrameLayout.LayoutParams.MATCH_PARENT))
+
+        downloadProgressOverlay.addView(downloadPercentText)
+        downloadProgressOverlay.addView(downloadTrack)
+
+        outerRoot.addView(
+            downloadProgressOverlay,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM
+            )
+        )
+    }
+
+    private fun showDownloadProgress(percent: Int) {
+        downloadHideJob?.cancel()
+        val params = downloadProgressOverlay.layoutParams as FrameLayout.LayoutParams
+        val targetBottomMargin = if (viewerOverlay != null) 0 else bottomBar.height
+        if (params.bottomMargin != targetBottomMargin) {
+            params.bottomMargin = targetBottomMargin
+            downloadProgressOverlay.layoutParams = params
+        }
+
+        if (downloadProgressOverlay.visibility != View.VISIBLE) {
+            downloadProgressOverlay.alpha = 1f
+            downloadProgressOverlay.visibility = View.VISIBLE
+        }
+        outerRoot.bringChildToFront(downloadProgressOverlay)
+
+        val clamped = percent.coerceIn(0, 100)
+        downloadPercentText.text = "$clamped%"
+        downloadTrack.post {
+            val w = (downloadTrack.width * (clamped / 100f)).toInt()
+            val fillParams = downloadFillView.layoutParams
+            if (fillParams.width != w) {
+                fillParams.width = w
+                downloadFillView.layoutParams = fillParams
+            }
+        }
+    }
+
+    private fun hideDownloadProgress(delayMs: Long = 450L) {
+        downloadHideJob?.cancel()
+        downloadHideJob = lifecycleScope.launch {
+            if (delayMs > 0) delay(delayMs)
+            downloadProgressOverlay.animate()
+                .alpha(0f)
+                .setDuration(220)
+                .withEndAction {
+                    downloadProgressOverlay.visibility = View.GONE
+                    downloadProgressOverlay.alpha = 1f
+                }
+                .start()
+        }
+    }
+
     private fun configureIntentionalHorizontalSwipe(pager: ViewPager2) {
         runCatching {
             val rv = pager.getChildAt(0) as? RecyclerView ?: return
@@ -284,13 +381,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
-    private fun createAppLogoIcon(sizeDp: Int, radiusDp: Int): ImageView {
+    private fun createAppLogoIcon(sizeDp: Int, radiusDp: Int, circle: Boolean = false): ImageView {
         val sizePx = dp(sizeDp)
         return ImageView(this).apply {
             setImageResource(R.drawable.ic_app_logo)
             scaleType = ImageView.ScaleType.CENTER_CROP
             background = GradientDrawable().apply {
-                cornerRadius = dp(radiusDp).toFloat()
+                if (circle) shape = GradientDrawable.OVAL
+                else cornerRadius = dp(radiusDp).toFloat()
                 setColor(Color.parseColor("#E1839D"))
             }
             clipToOutline = true
@@ -377,7 +475,7 @@ class MainActivity : AppCompatActivity() {
             onLikeClick = { post, pos -> toggleLike(adapterProvider(), post, pos, forceLike = false) },
             onDoubleTapLike = { post, pos -> if (!post.isLiked) toggleLike(adapterProvider(), post, pos, forceLike = true) },
             onDislikeClick = { post, pos -> toggleDislike(adapterProvider(), post, pos) },
-            onSaveClick = { post -> downloadPost(post) },
+            onSaveClick = { post, pos -> downloadPost(adapterProvider(), post, pos) },
             onFirstImageReady = onFirstImageReady
         )
     }
@@ -729,41 +827,25 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun buildAccountPage(): LinearLayout {
-        val pageRoot = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+    private fun buildAccountPage(): CoordinatorLayout {
+        val coordinator = CoordinatorLayout(this).apply {
             setBackgroundColor(Color.parseColor("#0D0D10"))
         }
 
-        val headerCard = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(26), dp(16), dp(12))
+        accountAppBar = AppBarLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#0D0D10"))
+            elevation = 0f
+            stateListAnimator = null
         }
 
-        val avatar = createAppLogoIcon(sizeDp = 48, radiusDp = 14).apply {
-            (layoutParams as LinearLayout.LayoutParams).setMargins(0, 0, dp(14), 0)
+        val collapsibleProfile = FrameLayout(this).apply {
+            layoutParams = AppBarLayout.LayoutParams(
+                AppBarLayout.LayoutParams.MATCH_PARENT,
+                AppBarLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                scrollFlags = AppBarLayout.LayoutParams.SCROLL_FLAG_SCROLL
+            }
         }
-
-        val userInfoBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
-        }
-
-        accountUserIdLabel = TextView(this).apply {
-            text = "PickMe"
-            textSize = 18f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE)
-        }
-
-        accountStatusBadge = TextView(this).apply {
-            textSize = 12f
-            setPadding(0, dp(2), 0, 0)
-        }
-
-        userInfoBox.addView(accountUserIdLabel)
-        userInfoBox.addView(accountStatusBadge)
 
         val settingsBtn = ImageView(this).apply {
             setImageResource(R.drawable.ic_settings)
@@ -775,31 +857,43 @@ class MainActivity : AppCompatActivity() {
                 setColor(Color.parseColor("#1C1C24"))
                 setStroke(2, Color.parseColor("#2E2E3A"))
             }
-            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42))
             setOnClickListener { showSettingsOverlay() }
         }
 
-        headerCard.addView(avatar)
-        headerCard.addView(userInfoBox)
-        headerCard.addView(settingsBtn)
+        val profileCenter = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(16), dp(26), dp(16), dp(16))
+        }
+
+        val avatar = createAppLogoIcon(sizeDp = 88, radiusDp = 44, circle = true)
+
+        accountUserIdLabel = TextView(this).apply {
+            text = "@user"
+            textSize = 17f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(12), 0, 0)
+        }
+
+        accountStatusBadge = TextView(this).apply {
+            textSize = 12f
+            gravity = Gravity.CENTER
+            setPadding(0, dp(3), 0, 0)
+        }
 
         val statsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(12), 0, dp(12), dp(12))
+            gravity = Gravity.CENTER
+            setPadding(0, dp(16), 0, dp(4))
         }
 
-        fun createStatTile(labelText: String): TextView {
-            val tile = LinearLayout(this).apply {
+        fun createStatColumn(labelText: String): TextView {
+            val col = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER
-                setPadding(dp(6), dp(10), dp(6), dp(10))
-                background = GradientDrawable().apply {
-                    cornerRadius = dp(12).toFloat()
-                    setColor(Color.parseColor("#16161D"))
-                }
-                layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
-                    setMargins(dp(4), 0, dp(4), 0)
-                }
+                gravity = Gravity.CENTER_HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
             }
             val valueView = TextView(this).apply {
                 text = "0"
@@ -810,25 +904,48 @@ class MainActivity : AppCompatActivity() {
             }
             val captionView = TextView(this).apply {
                 text = labelText
-                textSize = 11f
+                textSize = 12f
                 setTextColor(Color.parseColor("#8E8E99"))
                 gravity = Gravity.CENTER
                 setPadding(0, dp(2), 0, 0)
             }
-            tile.addView(valueView)
-            tile.addView(captionView)
-            statsRow.addView(tile)
+            col.addView(valueView)
+            col.addView(captionView)
+            statsRow.addView(col)
             return valueView
         }
 
-        statViewsValue = createStatTile("Просмотры")
-        statLikesValue = createStatTile("Лайки")
-        statDislikesValue = createStatTile("Дизлайки")
-        statDownloadsValue = createStatTile("Скачано")
+        statViewsValue = createStatColumn("Просмотры")
+        statLikesValue = createStatColumn("Лайки")
+        statDislikesValue = createStatColumn("Дизлайки")
+        statDownloadsValue = createStatColumn("Скачано")
+
+        profileCenter.addView(avatar)
+        profileCenter.addView(accountUserIdLabel)
+        profileCenter.addView(accountStatusBadge)
+        profileCenter.addView(statsRow, LinearLayout.LayoutParams(-1, -2))
+
+        collapsibleProfile.addView(
+            profileCenter,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+        collapsibleProfile.addView(
+            settingsBtn,
+            FrameLayout.LayoutParams(dp(42), dp(42), Gravity.TOP or Gravity.END).apply {
+                setMargins(0, dp(22), dp(16), 0)
+            }
+        )
 
         val subtabRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(Color.parseColor("#121218"))
+            layoutParams = AppBarLayout.LayoutParams(
+                AppBarLayout.LayoutParams.MATCH_PARENT,
+                AppBarLayout.LayoutParams.WRAP_CONTENT
+            )
         }
 
         accountSubtabLabels.clear()
@@ -857,8 +974,16 @@ class MainActivity : AppCompatActivity() {
             accountSubtabBars.add(indicator)
         }
 
+        accountAppBar.addView(collapsibleProfile)
+        accountAppBar.addView(subtabRow)
+
         val accountBody = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
+            layoutParams = CoordinatorLayout.LayoutParams(
+                CoordinatorLayout.LayoutParams.MATCH_PARENT,
+                CoordinatorLayout.LayoutParams.MATCH_PARENT
+            ).apply {
+                behavior = AppBarLayout.ScrollingViewBehavior()
+            }
         }
 
         likesGridAdapter = PostGridAdapter(likedGridPosts, imageLoader) { pos ->
@@ -891,14 +1016,18 @@ class MainActivity : AppCompatActivity() {
         accountBody.addView(downloadsEmptyText, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
         accountBody.addView(tastesScrollView, FrameLayout.LayoutParams(-1, -1))
 
-        pageRoot.addView(headerCard, LinearLayout.LayoutParams(-1, -2))
-        pageRoot.addView(statsRow, LinearLayout.LayoutParams(-1, -2))
-        pageRoot.addView(subtabRow, LinearLayout.LayoutParams(-1, -2))
-        pageRoot.addView(accountBody)
+        coordinator.addView(
+            accountAppBar,
+            CoordinatorLayout.LayoutParams(
+                CoordinatorLayout.LayoutParams.MATCH_PARENT,
+                CoordinatorLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+        coordinator.addView(accountBody)
 
         selectAccountSubtab(0)
         refreshAccountData()
-        return pageRoot
+        return coordinator
     }
 
     private fun createEmptyPlaceholder(text: String): TextView {
@@ -912,8 +1041,8 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun buildTastesView(): ScrollView {
-        val scroll = ScrollView(this).apply {
+    private fun buildTastesView(): NestedScrollView {
+        val scroll = NestedScrollView(this).apply {
             setBackgroundColor(Color.parseColor("#0D0D10"))
             isFillViewport = true
             visibility = View.GONE
@@ -1533,11 +1662,19 @@ class MainActivity : AppCompatActivity() {
 
         viewerOverlay = overlay
         outerRoot.addView(overlay, FrameLayout.LayoutParams(-1, -1))
+        if (downloadProgressOverlay.visibility == View.VISIBLE) {
+            (downloadProgressOverlay.layoutParams as FrameLayout.LayoutParams).bottomMargin = 0
+            outerRoot.bringChildToFront(downloadProgressOverlay)
+        }
     }
 
     private fun closeHistoryViewer() {
         viewerOverlay?.let { outerRoot.removeView(it) }
         viewerOverlay = null
+        if (downloadProgressOverlay.visibility == View.VISIBLE) {
+            (downloadProgressOverlay.layoutParams as FrameLayout.LayoutParams).bottomMargin = bottomBar.height
+            outerRoot.bringChildToFront(downloadProgressOverlay)
+        }
         refreshAccountData()
     }
 
@@ -1826,6 +1963,7 @@ class MainActivity : AppCompatActivity() {
             if (idx >= 0 && list[idx] !== source) {
                 list[idx].isLiked = source.isLiked
                 list[idx].isDisliked = source.isDisliked
+                list[idx].isDownloaded = source.isDownloaded
                 adapter.notifyItemChanged(idx, "REACTION_UPDATE")
             }
         }
@@ -1979,21 +2117,42 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun downloadPost(post: PostItem) {
-        Toast.makeText(this, "Скачиваю...", Toast.LENGTH_SHORT).show()
+    private fun downloadPost(targetAdapter: FeedAdapter, post: PostItem, position: Int) {
+        if (post.isDownloaded || repo.isPostDownloaded(post.id) || !downloadingIds.add(post.id)) {
+            if (!post.isDownloaded && repo.isPostDownloaded(post.id)) {
+                post.isDownloaded = true
+                if (position != RecyclerView.NO_POSITION) {
+                    targetAdapter.notifyItemChanged(position, "REACTION_UPDATE")
+                }
+                syncReactionAcrossFeeds(post)
+            }
+            return
+        }
+
+        showDownloadProgress(0)
         lifecycleScope.launch(Dispatchers.IO) {
             try {
-                repo.saveImageToGallery(post)
+                repo.saveImageToGallery(post) { percent ->
+                    runOnUiThread { showDownloadProgress(percent) }
+                }
                 repo.updateTagWeights(post.tags, 8)
                 repo.updateOwnerWeight(post.owner, 3)
+                post.isDownloaded = true
                 repo.addDownloadedPost(post)
                 repo.incrementStat("stat_downloads")
                 withContext(Dispatchers.Main) {
+                    downloadingIds.remove(post.id)
+                    if (position != RecyclerView.NO_POSITION) {
+                        targetAdapter.notifyItemChanged(position, "REACTION_UPDATE")
+                    }
+                    syncReactionAcrossFeeds(post)
                     if (mainPager.currentItem == 2 && viewerOverlay == null) refreshAccountData()
-                    Toast.makeText(this@MainActivity, "Сохранено в Pictures/PickMe", Toast.LENGTH_SHORT).show()
+                    hideDownloadProgress(450L)
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
+                    downloadingIds.remove(post.id)
+                    hideDownloadProgress(0L)
                     Toast.makeText(this@MainActivity, formatErrorMessage(e), Toast.LENGTH_LONG).show()
                 }
             }
