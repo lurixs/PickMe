@@ -141,7 +141,13 @@ class MainActivity : AppCompatActivity() {
                 )
                 val page = pages[viewType]
                 (page.parent as? ViewGroup)?.removeView(page)
-                addView(page, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+                addView(
+                    page,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT
+                    )
+                )
             }
             return PageViewHolder(wrapper)
         }
