@@ -7,6 +7,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.io.IOException
 import java.net.ConnectException
 import java.net.HttpURLConnection
@@ -58,6 +59,13 @@ class FeedRepository(private val context: Context) {
         getPrefs().edit().putString("seen_ids", recent).apply()
     }
 
+    fun getStat(key: String): Int = getPrefs().getInt(key, 0)
+
+    fun incrementStat(key: String, delta: Int = 1) {
+        val updated = (getPrefs().getInt(key, 0) + delta).coerceAtLeast(0)
+        getPrefs().edit().putInt(key, updated).apply()
+    }
+
     fun applyDailyDecay() {
         val prefs = getPrefs()
         val now = System.currentTimeMillis()
@@ -107,6 +115,72 @@ class FeedRepository(private val context: Context) {
         prefs.edit().apply {
             if (updated == 0) remove(key) else putInt(key, updated)
         }.apply()
+    }
+
+    fun getTopTags(limit: Int = 10): List<Pair<String, Int>> {
+        return getPrefs().all
+            .mapNotNull { (key, value) ->
+                if (key.startsWith("tag_score_") && value is Int && value > 0) {
+                    key.removePrefix("tag_score_") to value
+                } else null
+            }
+            .sortedByDescending { it.second }
+            .take(limit)
+    }
+
+    fun removeTagScore(tag: String) {
+        getPrefs().edit().remove("tag_score_$tag").apply()
+    }
+
+    fun getTopOwners(limit: Int = 6): List<Pair<String, Int>> {
+        return getPrefs().all
+            .mapNotNull { (key, value) ->
+                if (key.startsWith("owner_score_") && value is Int && value > 0) {
+                    key.removePrefix("owner_score_") to value
+                } else null
+            }
+            .sortedByDescending { it.second }
+            .take(limit)
+    }
+
+    fun removeOwnerScore(owner: String) {
+        getPrefs().edit().remove("owner_score_$owner").apply()
+    }
+
+    fun getBannedTags(): List<String> {
+        val raw = getPrefs().getString("banned_tags", "[]") ?: "[]"
+        return runCatching {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).map { arr.getString(it) }.filter { it.isNotBlank() }
+        }.getOrDefault(emptyList())
+    }
+
+    fun addBannedTag(tag: String) {
+        val clean = tag.trim().removePrefix("-").lowercase().replace(' ', '_')
+        if (clean.isEmpty()) return
+        val current = getBannedTags().toMutableList()
+        if (clean !in current) {
+            current.add(0, clean)
+            getPrefs().edit().putString("banned_tags", JSONArray(current).toString()).apply()
+        }
+    }
+
+    fun removeBannedTag(tag: String) {
+        val current = getBannedTags().filterNot { it.equals(tag, ignoreCase = true) }
+        getPrefs().edit().putString("banned_tags", JSONArray(current).toString()).apply()
+    }
+
+    fun getAutoDislikedTags(limit: Int = 8): List<Pair<String, Int>> {
+        val manual = getBannedTags().toSet()
+        return getPrefs().all
+            .mapNotNull { (key, value) ->
+                if (key.startsWith("tag_score_") && value is Int && value <= -4) {
+                    val tag = key.removePrefix("tag_score_")
+                    if (tag !in manual) tag to value else null
+                } else null
+            }
+            .sortedBy { it.second }
+            .take(limit)
     }
 
     fun recordSearchInterest(query: String) {
@@ -161,11 +235,76 @@ class FeedRepository(private val context: Context) {
         editor.apply()
     }
 
+    fun getLikedPosts(): List<PostItem> = readPostList("liked_posts.json")
+
+    fun getLikedIds(): Set<Long> = getLikedPosts().map { it.id }.toSet()
+
+    fun addLikedPost(post: PostItem) {
+        val current = getLikedPosts().filterNot { it.id == post.id }.toMutableList()
+        current.add(0, post.copy(isLiked = true, isDisliked = false))
+        writePostList("liked_posts.json", current.take(300))
+    }
+
+    fun removeLikedPost(postId: Long) {
+        val current = getLikedPosts().filterNot { it.id == postId }
+        writePostList("liked_posts.json", current)
+    }
+
+    fun getDownloadedPosts(): List<PostItem> = readPostList("downloaded_posts.json")
+
+    fun addDownloadedPost(post: PostItem) {
+        val current = getDownloadedPosts().filterNot { it.id == post.id }.toMutableList()
+        current.add(0, post.copy())
+        writePostList("downloaded_posts.json", current.take(300))
+    }
+
+    private fun readPostList(fileName: String): List<PostItem> {
+        val file = File(context.filesDir, fileName)
+        if (!file.exists()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(file.readText())
+            (0 until arr.length()).map { i ->
+                val obj = arr.getJSONObject(i)
+                val tagsArr = obj.optJSONArray("tags") ?: JSONArray()
+                val tags = (0 until tagsArr.length()).map { idx -> tagsArr.getString(idx) }
+                PostItem(
+                    id = obj.optLong("id"),
+                    fileUrl = obj.optString("fileUrl"),
+                    sampleUrl = obj.optString("sampleUrl"),
+                    tags = tags,
+                    owner = obj.optString("owner", "unknown"),
+                    isLiked = obj.optBoolean("isLiked", false),
+                    isDisliked = false
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun writePostList(fileName: String, posts: List<PostItem>) {
+        runCatching {
+            val arr = JSONArray()
+            for (post in posts) {
+                val obj = JSONObject().apply {
+                    put("id", post.id)
+                    put("fileUrl", post.fileUrl)
+                    put("sampleUrl", post.sampleUrl)
+                    put("owner", post.owner)
+                    put("isLiked", post.isLiked)
+                    put("tags", JSONArray(post.tags))
+                }
+                arr.put(obj)
+            }
+            File(context.filesDir, fileName).writeText(arr.toString())
+        }
+    }
+
     private fun pickDiverseRecommendedTags(count: Int): List<String> {
+        val banned = getBannedTags().toSet()
         val positiveTags = mutableListOf<Pair<String, Int>>()
         for ((key, value) in getPrefs().all) {
             if (key.startsWith("tag_score_") && value is Int && value > 0) {
-                positiveTags.add(key.removePrefix("tag_score_") to value)
+                val tag = key.removePrefix("tag_score_")
+                if (tag !in banned) positiveTags.add(tag to value)
             }
         }
         if (positiveTags.isEmpty()) return emptyList()
@@ -188,13 +327,10 @@ class FeedRepository(private val context: Context) {
         return selected
     }
 
-    private fun getDislikedTags(limit: Int = 5): List<String> {
-        return getPrefs().all
-            .filter { it.key.startsWith("tag_score_") && (it.value as? Int ?: 0) <= -4 }
-            .entries
-            .sortedBy { it.value as Int }
-            .take(limit)
-            .map { "-${it.key.removePrefix("tag_score_")}" }
+    private fun getDislikedTags(limit: Int = 8): List<String> {
+        val banned = getBannedTags()
+        val autoDisliked = getAutoDislikedTags(limit).map { it.first }
+        return (banned + autoDisliked).distinct().take(limit).map { "-$it" }
     }
 
     fun verifyCredentials(userId: String, apiKey: String) {
@@ -219,7 +355,7 @@ class FeedRepository(private val context: Context) {
             )
         } else {
             val recommendedTags = pickDiverseRecommendedTags(3)
-            val negativeTags = getDislikedTags(5)
+            val negativeTags = getDislikedTags(8)
             var successCount = 0
             var lastFailure: Throwable? = null
 
@@ -273,6 +409,7 @@ class FeedRepository(private val context: Context) {
         val encodedKey = URLEncoder.encode(apiKey, "UTF-8")
         val encodedTags = URLEncoder.encode(allTags.joinToString(" "), "UTF-8")
         val initialPid = if (ignoreSeen) Random.nextInt(0, 15) else if (targetTag != null) Random.nextInt(0, 25) else Random.nextInt(0, 60)
+        val likedIds = getLikedIds()
 
         fun requestCandidates(pid: Int): MutableList<PostItem> {
             val urlString =
@@ -302,7 +439,8 @@ class FeedRepository(private val context: Context) {
                             fileUrl = fileUrl,
                             sampleUrl = sampleUrl,
                             tags = tagsRaw.split(" ").filter { it.isNotBlank() },
-                            owner = owner
+                            owner = owner,
+                            isLiked = id in likedIds
                         )
                     )
                 }
