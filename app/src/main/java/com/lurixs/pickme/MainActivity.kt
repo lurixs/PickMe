@@ -88,10 +88,16 @@ class MainActivity : AppCompatActivity() {
     private lateinit var downloadsEmptyText: TextView
     private lateinit var downloadsGridAdapter: PostGridAdapter
     private lateinit var tastesScrollView: NestedScrollView
-    private lateinit var topTagsContainer: LinearLayout
+    private lateinit var franchiseTagsContainer: LinearLayout
+    private lateinit var generalTagsContainer: LinearLayout
     private lateinit var topOwnersContainer: LinearLayout
     private lateinit var blacklistContainer: LinearLayout
     private var accountSubtabIndex = 0
+
+    private var expandFranchiseTags = false
+    private var expandGeneralTags = false
+    private var expandOwners = false
+    private var expandBlacklist = false
 
     private val navIcons = mutableListOf<ImageView>()
     private val navLabels = mutableListOf<TextView>()
@@ -101,6 +107,7 @@ class MainActivity : AppCompatActivity() {
     private var startupSplashOverlay: LinearLayout? = null
     private var isSplashActive = false
     private var splashTimeoutJob: Job? = null
+    private var tagResolveJob: Job? = null
 
     private val feedPosts = mutableListOf<PostItem>()
     private val searchPosts = mutableListOf<PostItem>()
@@ -245,6 +252,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (position == 2) {
                     refreshAccountData()
+                    resolveStoredTagsInBackground()
                 }
                 if (position != 0) {
                     hideKeyboard()
@@ -288,6 +296,23 @@ class MainActivity : AppCompatActivity() {
         } else {
             showStartupSplash()
             loadMoreFeed()
+            resolveStoredTagsInBackground()
+        }
+    }
+
+    private fun resolveStoredTagsInBackground() {
+        val prefs = repo.getPrefs()
+        val uid = prefs.getString("user_id", "") ?: ""
+        val key = prefs.getString("api_key", "") ?: ""
+        if (uid.isEmpty() || key.isEmpty() || tagResolveJob?.isActive == true) return
+
+        tagResolveJob = lifecycleScope.launch(Dispatchers.IO) {
+            val changed = repo.resolveStoredScoreTags(uid, key)
+            if (changed) {
+                withContext(Dispatchers.Main) {
+                    if (mainPager.currentItem == 2) refreshTastesUi()
+                }
+            }
         }
     }
 
@@ -475,15 +500,16 @@ class MainActivity : AppCompatActivity() {
     private fun createFeedAdapter(
         items: MutableList<PostItem>,
         adapterProvider: () -> FeedAdapter,
+        allowRecUpdate: Boolean,
         onFirstImageReady: (() -> Unit)? = null
     ): FeedAdapter {
         return FeedAdapter(
             items = items,
             imageLoader = imageLoader,
-            onLikeClick = { post, pos -> toggleLike(adapterProvider(), post, pos, forceLike = false) },
-            onDoubleTapLike = { post, pos -> if (!post.isLiked) toggleLike(adapterProvider(), post, pos, forceLike = true) },
-            onDislikeClick = { post, pos -> toggleDislike(adapterProvider(), post, pos) },
-            onSaveClick = { post, pos -> downloadPost(adapterProvider(), post, pos) },
+            onLikeClick = { post, pos -> toggleLike(adapterProvider(), post, pos, forceLike = false, allowRecUpdate = allowRecUpdate) },
+            onDoubleTapLike = { post, pos -> if (!post.isLiked) toggleLike(adapterProvider(), post, pos, forceLike = true, allowRecUpdate = allowRecUpdate) },
+            onDislikeClick = { post, pos -> toggleDislike(adapterProvider(), post, pos, allowRecUpdate = allowRecUpdate) },
+            onSaveClick = { post, pos -> downloadPost(adapterProvider(), post, pos, allowRecUpdate = allowRecUpdate) },
             onFirstImageReady = onFirstImageReady
         )
     }
@@ -548,6 +574,7 @@ class MainActivity : AppCompatActivity() {
         feedAdapter = createFeedAdapter(
             items = feedPosts,
             adapterProvider = { feedAdapter },
+            allowRecUpdate = true,
             onFirstImageReady = { dismissStartupSplash() }
         )
         feedViewPager.adapter = feedAdapter
@@ -711,7 +738,7 @@ class MainActivity : AppCompatActivity() {
             offscreenPageLimit = 2
         }
 
-        searchAdapter = createFeedAdapter(searchPosts, { searchAdapter })
+        searchAdapter = createFeedAdapter(searchPosts, { searchAdapter }, allowRecUpdate = false)
         searchViewPager.adapter = searchAdapter
 
         searchViewPager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
@@ -1064,24 +1091,25 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(16), dp(16), dp(16), dp(28))
         }
 
-        fun sectionHeader(title: String): TextView {
+        fun sectionHeader(title: String, topPadDp: Int = 8): TextView {
             return TextView(this).apply {
                 text = title
                 textSize = 15f
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(Color.parseColor("#E4E4EE"))
-                setPadding(0, dp(8), 0, dp(10))
+                setPadding(0, dp(topPadDp), 0, dp(10))
             }
         }
 
-        topTagsContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        franchiseTagsContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        generalTagsContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         topOwnersContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         blacklistContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
         val blacklistHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(16), 0, dp(10))
+            setPadding(0, dp(18), 0, dp(10))
         }
         val blacklistTitle = TextView(this).apply {
             text = "Чёрный список тегов"
@@ -1118,9 +1146,11 @@ class MainActivity : AppCompatActivity() {
         blacklistHeader.addView(blacklistTitle)
         blacklistHeader.addView(addBanBtn)
 
-        root.addView(sectionHeader("Топ-теги (нажми для поиска)"))
-        root.addView(topTagsContainer)
-        root.addView(sectionHeader("Любимые авторы").apply { setPadding(0, dp(18), 0, dp(10)) })
+        root.addView(sectionHeader("Персонажи и тайтлы (Аниме / Игры)", topPadDp = 4))
+        root.addView(franchiseTagsContainer)
+        root.addView(sectionHeader("Общие теги (нажми для поиска)", topPadDp = 18))
+        root.addView(generalTagsContainer)
+        root.addView(sectionHeader("Любимые авторы", topPadDp = 18))
         root.addView(topOwnersContainer)
         root.addView(blacklistHeader)
         root.addView(blacklistContainer)
@@ -1175,90 +1205,147 @@ class MainActivity : AppCompatActivity() {
         selectAccountSubtab(accountSubtabIndex)
     }
 
+    private fun <T> populateExpandableSection(
+        container: LinearLayout,
+        items: List<T>,
+        expanded: Boolean,
+        emptyMessage: String,
+        onToggleExpanded: () -> Unit,
+        bindRow: (T) -> View
+    ) {
+        container.removeAllViews()
+        if (items.isEmpty()) {
+            container.addView(createEmptyTastesRow(emptyMessage))
+            return
+        }
+
+        val visibleItems = if (expanded || items.size <= 3) items else items.take(3)
+        for (item in visibleItems) {
+            container.addView(bindRow(item))
+        }
+
+        if (items.size > 3) {
+            val toggleBtn = TextView(this).apply {
+                text = if (expanded) "Свернуть" else "Показать все (${items.size})"
+                textSize = 13f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(accentColor)
+                gravity = Gravity.CENTER
+                setPadding(0, dp(8), 0, dp(10))
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(10).toFloat()
+                    setColor(Color.parseColor("#16161D"))
+                }
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+                    setMargins(0, 0, 0, dp(6))
+                }
+                setOnClickListener { onToggleExpanded() }
+            }
+            container.addView(toggleBtn)
+        }
+    }
+
     private fun refreshTastesUi() {
-        topTagsContainer.removeAllViews()
-        val topTags = repo.getTopTags(10)
-        if (topTags.isEmpty()) {
-            topTagsContainer.addView(createEmptyTastesRow("Пока недостаточно данных — лайкай и листай ленту"))
-        } else {
-            val maxScore = topTags.first().second.coerceAtLeast(1)
-            for ((tag, score) in topTags) {
-                topTagsContainer.addView(
-                    createTasteRow(
-                        title = "#$tag",
-                        scoreText = "+$score",
-                        progressRatio = score.toFloat() / maxScore.toFloat(),
-                        barColor = accentColor,
-                        onRowClick = { openSearchForQuery(tag) },
-                        onRemoveClick = {
-                            repo.removeTagScore(tag)
-                            refreshTastesUi()
-                        }
-                    )
-                )
+        val franchiseTags = repo.getTopFranchiseAndCharacterTags(20)
+        val maxFranchise = franchiseTags.firstOrNull()?.second?.coerceAtLeast(1) ?: 1
+        populateExpandableSection(
+            container = franchiseTagsContainer,
+            items = franchiseTags,
+            expanded = expandFranchiseTags,
+            emptyMessage = "Персонажи и тайтлы появятся после лайков",
+            onToggleExpanded = {
+                expandFranchiseTags = !expandFranchiseTags
+                refreshTastesUi()
             }
+        ) { (tag, score) ->
+            createTasteRow(
+                title = "#$tag",
+                scoreText = "+$score",
+                progressRatio = score.toFloat() / maxFranchise.toFloat(),
+                barColor = accentColor,
+                onRowClick = { openSearchForQuery(tag) },
+                onRemoveClick = {
+                    repo.removeTagScore(tag)
+                    refreshTastesUi()
+                }
+            )
         }
 
-        topOwnersContainer.removeAllViews()
-        val topOwners = repo.getTopOwners(6)
-        if (topOwners.isEmpty()) {
-            topOwnersContainer.addView(createEmptyTastesRow("Любимые авторы появятся после лайков и скачиваний"))
-        } else {
-            val maxOwnerScore = topOwners.first().second.coerceAtLeast(1)
-            for ((owner, score) in topOwners) {
-                val safeUser = owner.trim().replace(' ', '_')
-                topOwnersContainer.addView(
-                    createTasteRow(
-                        title = owner,
-                        scoreText = "+$score",
-                        progressRatio = score.toFloat() / maxOwnerScore.toFloat(),
-                        barColor = accentColor,
-                        onRowClick = { openSearchForQuery("user:$safeUser") },
-                        onRemoveClick = {
-                            repo.removeOwnerScore(owner)
-                            refreshTastesUi()
-                        }
-                    )
-                )
+        val generalTags = repo.getTopGeneralTags(20)
+        val maxGeneral = generalTags.firstOrNull()?.second?.coerceAtLeast(1) ?: 1
+        populateExpandableSection(
+            container = generalTagsContainer,
+            items = generalTags,
+            expanded = expandGeneralTags,
+            emptyMessage = "Пока недостаточно данных — лайкай и листай ленту",
+            onToggleExpanded = {
+                expandGeneralTags = !expandGeneralTags
+                refreshTastesUi()
             }
+        ) { (tag, score) ->
+            createTasteRow(
+                title = "#$tag",
+                scoreText = "+$score",
+                progressRatio = score.toFloat() / maxGeneral.toFloat(),
+                barColor = accentColor,
+                onRowClick = { openSearchForQuery(tag) },
+                onRemoveClick = {
+                    repo.removeTagScore(tag)
+                    refreshTastesUi()
+                }
+            )
         }
 
-        blacklistContainer.removeAllViews()
-        val manualBanned = repo.getBannedTags()
-        val autoDisliked = repo.getAutoDislikedTags(8)
-        if (manualBanned.isEmpty() && autoDisliked.isEmpty()) {
-            blacklistContainer.addView(createEmptyTastesRow("Скрытых тегов пока нет"))
-        } else {
-            for (tag in manualBanned) {
-                blacklistContainer.addView(
-                    createTasteRow(
-                        title = "-$tag",
-                        scoreText = "бан",
-                        progressRatio = 0f,
-                        barColor = Color.TRANSPARENT,
-                        onRowClick = null,
-                        onRemoveClick = {
-                            repo.removeBannedTag(tag)
-                            refreshTastesUi()
-                        }
-                    )
-                )
+        val topOwners = repo.getTopOwners(12)
+        val maxOwner = topOwners.firstOrNull()?.second?.coerceAtLeast(1) ?: 1
+        populateExpandableSection(
+            container = topOwnersContainer,
+            items = topOwners,
+            expanded = expandOwners,
+            emptyMessage = "Любимые авторы появятся после лайков и скачиваний",
+            onToggleExpanded = {
+                expandOwners = !expandOwners
+                refreshTastesUi()
             }
-            for ((tag, score) in autoDisliked) {
-                blacklistContainer.addView(
-                    createTasteRow(
-                        title = "-$tag",
-                        scoreText = "$score",
-                        progressRatio = 0f,
-                        barColor = Color.TRANSPARENT,
-                        onRowClick = null,
-                        onRemoveClick = {
-                            repo.removeTagScore(tag)
-                            refreshTastesUi()
-                        }
-                    )
-                )
+        ) { (owner, score) ->
+            val safeUser = owner.trim().replace(' ', '_')
+            createTasteRow(
+                title = owner,
+                scoreText = "+$score",
+                progressRatio = score.toFloat() / maxOwner.toFloat(),
+                barColor = accentColor,
+                onRowClick = { openSearchForQuery("user:$safeUser") },
+                onRemoveClick = {
+                    repo.removeOwnerScore(owner)
+                    refreshTastesUi()
+                }
+            )
+        }
+
+        val manualBanned = repo.getBannedTags().map { Triple(it, "бан", true) }
+        val autoDisliked = repo.getAutoDislikedTags(12).map { Triple(it.first, "${it.second}", false) }
+        val allDisliked = manualBanned + autoDisliked
+        populateExpandableSection(
+            container = blacklistContainer,
+            items = allDisliked,
+            expanded = expandBlacklist,
+            emptyMessage = "Скрытых тегов пока нет",
+            onToggleExpanded = {
+                expandBlacklist = !expandBlacklist
+                refreshTastesUi()
             }
+        ) { (tag, scoreLabel, isManual) ->
+            createTasteRow(
+                title = "-$tag",
+                scoreText = scoreLabel,
+                progressRatio = 0f,
+                barColor = Color.TRANSPARENT,
+                onRowClick = null,
+                onRemoveClick = {
+                    if (isManual) repo.removeBannedTag(tag) else repo.removeTagScore(tag)
+                    refreshTastesUi()
+                }
+            )
         }
     }
 
@@ -1376,6 +1463,54 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun createPasswordKeyField(hintText: String, initialValue: String): Pair<LinearLayout, EditText> {
+        var isKeyVisible = false
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = GradientDrawable().apply {
+                cornerRadius = dp(14).toFloat()
+                setColor(Color.parseColor("#1C1C24"))
+                setStroke(2, Color.parseColor("#2E2E3A"))
+            }
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, 0, 0, dp(14)) }
+        }
+
+        val input = EditText(this).apply {
+            hint = hintText
+            setText(initialValue)
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#6E6E7A"))
+            textSize = 16f
+            setSingleLine(true)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setBackgroundColor(Color.TRANSPARENT)
+            setPadding(dp(16), dp(14), dp(8), dp(14))
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        }
+
+        val toggleEyeBtn = ImageView(this).apply {
+            setImageResource(R.drawable.ic_visibility_off)
+            setColorFilter(Color.parseColor("#8E8E99"))
+            setPadding(dp(12), dp(12), dp(14), dp(12))
+            layoutParams = LinearLayout.LayoutParams(dp(46), dp(46))
+            setOnClickListener {
+                isKeyVisible = !isKeyVisible
+                input.inputType = if (isKeyVisible) {
+                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                } else {
+                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                }
+                input.setSelection(input.text?.length ?: 0)
+                setImageResource(if (isKeyVisible) R.drawable.ic_visibility else R.drawable.ic_visibility_off)
+            }
+        }
+
+        row.addView(input)
+        row.addView(toggleEyeBtn)
+        return row to input
+    }
+
     private fun showSettingsOverlay() {
         if (settingsOverlay != null) return
         val prefs = repo.getPrefs()
@@ -1433,51 +1568,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val userIdInput = styleAuthField("User ID", prefs.getString("user_id", "") ?: "", numeric = true)
-
-        var isKeyVisible = false
-        val apiKeyRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = GradientDrawable().apply {
-                cornerRadius = dp(14).toFloat()
-                setColor(Color.parseColor("#1C1C24"))
-                setStroke(2, Color.parseColor("#2E2E3A"))
-            }
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, 0, 0, dp(14)) }
-        }
-
-        val apiKeyInput = EditText(this).apply {
-            hint = "API Key"
-            setText(prefs.getString("api_key", "") ?: "")
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.parseColor("#6E6E7A"))
-            textSize = 16f
-            setSingleLine(true)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setBackgroundColor(Color.TRANSPARENT)
-            setPadding(dp(16), dp(14), dp(8), dp(14))
-            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
-        }
-
-        val toggleEyeBtn = ImageView(this).apply {
-            setImageResource(R.drawable.ic_visibility_off)
-            setColorFilter(Color.parseColor("#8E8E99"))
-            setPadding(dp(12), dp(12), dp(14), dp(12))
-            layoutParams = LinearLayout.LayoutParams(dp(46), dp(46))
-            setOnClickListener {
-                isKeyVisible = !isKeyVisible
-                apiKeyInput.inputType = if (isKeyVisible) {
-                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-                } else {
-                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-                }
-                apiKeyInput.setSelection(apiKeyInput.text?.length ?: 0)
-                setImageResource(if (isKeyVisible) R.drawable.ic_visibility else R.drawable.ic_visibility_off)
-            }
-        }
-
-        apiKeyRow.addView(apiKeyInput)
-        apiKeyRow.addView(toggleEyeBtn)
+        val (apiKeyRow, apiKeyInput) = createPasswordKeyField("API Key", prefs.getString("api_key", "") ?: "")
 
         val statusText = TextView(this).apply {
             textSize = 13f
@@ -1626,7 +1717,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         lateinit var viewerAdapter: FeedAdapter
-        viewerAdapter = createFeedAdapter(viewerPosts, { viewerAdapter })
+        viewerAdapter = createFeedAdapter(viewerPosts, { viewerAdapter }, allowRecUpdate = false)
         viewerPager.adapter = viewerAdapter
         viewerPager.setCurrentItem(startPosition.coerceIn(0, viewerPosts.lastIndex), false)
 
@@ -1846,7 +1937,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val userIdInput = styleAuthField("User ID", prefs.getString("user_id", "") ?: "", numeric = true)
-        val apiKeyInput = styleAuthField("API Key", prefs.getString("api_key", "") ?: "")
+        val (apiKeyRow, apiKeyInput) = createPasswordKeyField("API Key", prefs.getString("api_key", "") ?: "")
 
         val authStatusText = TextView(this).apply {
             textSize = 13f
@@ -1919,7 +2010,7 @@ class MainActivity : AppCompatActivity() {
         overlay.addView(logoText)
         overlay.addView(subtitleText)
         overlay.addView(userIdInput)
-        overlay.addView(apiKeyInput)
+        overlay.addView(apiKeyRow)
         overlay.addView(authStatusText)
         overlay.addView(continueBtn)
         overlay.addView(footerNote)
@@ -1948,6 +2039,19 @@ class MainActivity : AppCompatActivity() {
         imm?.hideSoftInputFromWindow(token, 0)
     }
 
+    private fun applyPositivePostSignal(post: PostItem, strength: Float) {
+        val prefs = repo.getPrefs()
+        val uid = prefs.getString("user_id", "") ?: ""
+        val key = prefs.getString("api_key", "") ?: ""
+        lifecycleScope.launch(Dispatchers.IO) {
+            val resolved = repo.resolveTagMetadata(post.tags, uid, key)
+            repo.updateTagWeights(post.tags, strength)
+            if (resolved && mainPager.currentItem == 2 && viewerOverlay == null) {
+                withContext(Dispatchers.Main) { refreshTastesUi() }
+            }
+        }
+    }
+
     private fun evaluateEngagement() {
         if (currentPosition !in feedPosts.indices || postEnterTimeMs == 0L) return
         val elapsedMs = SystemClock.elapsedRealtime() - postEnterTimeMs
@@ -1957,13 +2061,11 @@ class MainActivity : AppCompatActivity() {
         }
         if (post.isLiked || post.isDisliked) return
 
-        val delta = when {
-            elapsedMs < 1500L -> -2
-            elapsedMs in 4000L..9999L -> 1
-            elapsedMs >= 10000L -> 2
-            else -> 0
+        when {
+            elapsedMs < 1500L -> repo.updateTagWeights(post.tags, -2f)
+            elapsedMs in 4000L..9999L -> applyPositivePostSignal(post, 0.25f)
+            elapsedMs >= 10000L -> applyPositivePostSignal(post, 0.5f)
         }
-        if (delta != 0) repo.updateTagWeights(post.tags, delta)
     }
 
     private fun syncReactionAcrossFeeds(source: PostItem) {
@@ -1978,7 +2080,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun toggleLike(targetAdapter: FeedAdapter, post: PostItem, position: Int, forceLike: Boolean) {
+    private fun toggleLike(
+        targetAdapter: FeedAdapter,
+        post: PostItem,
+        position: Int,
+        forceLike: Boolean,
+        allowRecUpdate: Boolean
+    ) {
         if (position == RecyclerView.NO_POSITION) return
         if (forceLike && post.isLiked) return
 
@@ -1986,35 +2094,52 @@ class MainActivity : AppCompatActivity() {
         if (turningOn && post.isDisliked) {
             post.isDisliked = false
             repo.incrementStat("stat_dislikes", -1)
-            repo.updateTagWeights(post.tags, 6)
-            repo.updateOwnerWeight(post.owner, 3)
+            if (allowRecUpdate) {
+                repo.updateTagWeights(post.tags, 6f)
+                repo.updateOwnerWeight(post.owner, 3)
+            }
         }
 
         post.isLiked = turningOn
         targetAdapter.notifyItemChanged(position, "REACTION_UPDATE")
-        repo.updateTagWeights(post.tags, if (post.isLiked) 5 else -4)
-        repo.updateOwnerWeight(post.owner, if (post.isLiked) 2 else -2)
+        if (allowRecUpdate) {
+            if (post.isLiked) {
+                applyPositivePostSignal(post, 1.0f)
+            } else {
+                repo.updateTagWeights(post.tags, -4f)
+            }
+            repo.updateOwnerWeight(post.owner, if (post.isLiked) 2 else -2)
+        }
         if (post.isLiked) repo.addLikedPost(post) else repo.removeLikedPost(post.id)
         syncReactionAcrossFeeds(post)
         if (mainPager.currentItem == 2 && viewerOverlay == null) refreshAccountData()
     }
 
-    private fun toggleDislike(targetAdapter: FeedAdapter, post: PostItem, position: Int) {
+    private fun toggleDislike(
+        targetAdapter: FeedAdapter,
+        post: PostItem,
+        position: Int,
+        allowRecUpdate: Boolean
+    ) {
         if (position == RecyclerView.NO_POSITION) return
 
         val turningOn = !post.isDisliked
         if (turningOn && post.isLiked) {
             post.isLiked = false
             repo.removeLikedPost(post.id)
-            repo.updateTagWeights(post.tags, -5)
-            repo.updateOwnerWeight(post.owner, -2)
+            if (allowRecUpdate) {
+                repo.updateTagWeights(post.tags, -5f)
+                repo.updateOwnerWeight(post.owner, -2)
+            }
         }
 
         post.isDisliked = turningOn
         targetAdapter.notifyItemChanged(position, "REACTION_UPDATE")
         repo.incrementStat("stat_dislikes", if (post.isDisliked) 1 else -1)
-        repo.updateTagWeights(post.tags, if (post.isDisliked) -6 else 6)
-        repo.updateOwnerWeight(post.owner, if (post.isDisliked) -3 else 3)
+        if (allowRecUpdate) {
+            repo.updateTagWeights(post.tags, if (post.isDisliked) -6f else 6f)
+            repo.updateOwnerWeight(post.owner, if (post.isDisliked) -3 else 3)
+        }
         syncReactionAcrossFeeds(post)
         if (mainPager.currentItem == 2 && viewerOverlay == null) refreshAccountData()
     }
@@ -2084,7 +2209,6 @@ class MainActivity : AppCompatActivity() {
                 val existingIds = items.map { it.id }.toSet()
                 val newItems = repo.loadPosts(userId, apiKey, query, existingIds)
                 if (newItems.isNotEmpty() && query.isNotEmpty() && isInitialPage) {
-                    repo.recordSearchInterest(query)
                     repo.addSearchHistory(query)
                 }
                 withContext(Dispatchers.Main) {
@@ -2126,7 +2250,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun downloadPost(targetAdapter: FeedAdapter, post: PostItem, position: Int) {
+    private fun downloadPost(
+        targetAdapter: FeedAdapter,
+        post: PostItem,
+        position: Int,
+        allowRecUpdate: Boolean
+    ) {
         if (post.id in downloadingIds) return
         if (post.isDownloaded || repo.isPostDownloaded(post.id)) {
             if (!post.isDownloaded) {
@@ -2140,24 +2269,28 @@ class MainActivity : AppCompatActivity() {
                 .setTitle("Скачать повторно?")
                 .setMessage("Это фото уже было скачано ранее. Точно хотите скачать его ещё раз?")
                 .setPositiveButton("Скачать") { _, _ ->
-                    startDownload(targetAdapter, post, position, isRedownload = true)
+                    startDownload(targetAdapter, post, position, isRedownload = true, allowRecUpdate = allowRecUpdate)
                 }
                 .setNegativeButton("Отмена", null)
                 .show()
             return
         }
-        startDownload(targetAdapter, post, position, isRedownload = false)
+        startDownload(targetAdapter, post, position, isRedownload = false, allowRecUpdate = allowRecUpdate)
     }
 
     private fun startDownload(
         targetAdapter: FeedAdapter,
         post: PostItem,
         position: Int,
-        isRedownload: Boolean
+        isRedownload: Boolean,
+        allowRecUpdate: Boolean
     ) {
         if (!downloadingIds.add(post.id)) return
         val sessionId = ++activeDownloadSessionId
         showDownloadProgress(sessionId, 0)
+        val prefs = repo.getPrefs()
+        val uid = prefs.getString("user_id", "") ?: ""
+        val key = prefs.getString("api_key", "") ?: ""
 
         lifecycleScope.launch(Dispatchers.IO) {
             try {
@@ -2165,8 +2298,11 @@ class MainActivity : AppCompatActivity() {
                     runOnUiThread { showDownloadProgress(sessionId, percent) }
                 }
                 if (!isRedownload) {
-                    repo.updateTagWeights(post.tags, 8)
-                    repo.updateOwnerWeight(post.owner, 3)
+                    if (allowRecUpdate) {
+                        repo.resolveTagMetadata(post.tags, uid, key)
+                        repo.updateTagWeights(post.tags, 1.5f)
+                        repo.updateOwnerWeight(post.owner, 3)
+                    }
                     repo.incrementStat("stat_downloads")
                 }
                 post.isDownloaded = true
