@@ -53,6 +53,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var downloadTrack: FrameLayout
     private lateinit var downloadFillView: View
     private var downloadHideJob: Job? = null
+    private var activeDownloadSessionId = 0L
     private val downloadingIds = mutableSetOf<Long>()
 
     private lateinit var feedViewPager: ViewPager2
@@ -331,8 +332,12 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun showDownloadProgress(percent: Int) {
+    private fun showDownloadProgress(sessionId: Long, percent: Int) {
+        if (sessionId != activeDownloadSessionId) return
         downloadHideJob?.cancel()
+        downloadProgressOverlay.animate().cancel()
+        downloadProgressOverlay.alpha = 1f
+
         val params = downloadProgressOverlay.layoutParams as FrameLayout.LayoutParams
         val targetBottomMargin = if (viewerOverlay != null) 0 else bottomBar.height
         if (params.bottomMargin != targetBottomMargin) {
@@ -341,7 +346,6 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (downloadProgressOverlay.visibility != View.VISIBLE) {
-            downloadProgressOverlay.alpha = 1f
             downloadProgressOverlay.visibility = View.VISIBLE
         }
         outerRoot.bringChildToFront(downloadProgressOverlay)
@@ -349,6 +353,7 @@ class MainActivity : AppCompatActivity() {
         val clamped = percent.coerceIn(0, 100)
         downloadPercentText.text = "$clamped%"
         downloadTrack.post {
+            if (sessionId != activeDownloadSessionId && downloadProgressOverlay.visibility != View.VISIBLE) return@post
             val w = (downloadTrack.width * (clamped / 100f)).toInt()
             val fillParams = downloadFillView.layoutParams
             if (fillParams.width != w) {
@@ -361,15 +366,15 @@ class MainActivity : AppCompatActivity() {
     private fun hideDownloadProgress(delayMs: Long = 450L) {
         downloadHideJob?.cancel()
         downloadHideJob = lifecycleScope.launch {
-            if (delayMs > 0) delay(delayMs)
+            if (delayMs > 0L) delay(delayMs)
+            downloadProgressOverlay.animate().cancel()
             downloadProgressOverlay.animate()
                 .alpha(0f)
-                .setDuration(220)
-                .withEndAction {
-                    downloadProgressOverlay.visibility = View.GONE
-                    downloadProgressOverlay.alpha = 1f
-                }
+                .setDuration(220L)
                 .start()
+            delay(240L)
+            downloadProgressOverlay.visibility = View.GONE
+            downloadProgressOverlay.alpha = 1f
         }
     }
 
@@ -948,7 +953,9 @@ class MainActivity : AppCompatActivity() {
             layoutParams = AppBarLayout.LayoutParams(
                 AppBarLayout.LayoutParams.MATCH_PARENT,
                 AppBarLayout.LayoutParams.WRAP_CONTENT
-            )
+            ).apply {
+                scrollFlags = 0
+            }
         }
 
         accountSubtabLabels.clear()
@@ -2120,28 +2127,50 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun downloadPost(targetAdapter: FeedAdapter, post: PostItem, position: Int) {
-        if (post.isDownloaded || repo.isPostDownloaded(post.id) || !downloadingIds.add(post.id)) {
-            if (!post.isDownloaded && repo.isPostDownloaded(post.id)) {
+        if (post.id in downloadingIds) return
+        if (post.isDownloaded || repo.isPostDownloaded(post.id)) {
+            if (!post.isDownloaded) {
                 post.isDownloaded = true
                 if (position != RecyclerView.NO_POSITION) {
                     targetAdapter.notifyItemChanged(position, "REACTION_UPDATE")
                 }
                 syncReactionAcrossFeeds(post)
             }
+            AlertDialog.Builder(this)
+                .setTitle("Скачать повторно?")
+                .setMessage("Это фото уже было скачано ранее. Точно хотите скачать его ещё раз?")
+                .setPositiveButton("Скачать") { _, _ ->
+                    startDownload(targetAdapter, post, position, isRedownload = true)
+                }
+                .setNegativeButton("Отмена", null)
+                .show()
             return
         }
+        startDownload(targetAdapter, post, position, isRedownload = false)
+    }
 
-        showDownloadProgress(0)
+    private fun startDownload(
+        targetAdapter: FeedAdapter,
+        post: PostItem,
+        position: Int,
+        isRedownload: Boolean
+    ) {
+        if (!downloadingIds.add(post.id)) return
+        val sessionId = ++activeDownloadSessionId
+        showDownloadProgress(sessionId, 0)
+
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 repo.saveImageToGallery(post) { percent ->
-                    runOnUiThread { showDownloadProgress(percent) }
+                    runOnUiThread { showDownloadProgress(sessionId, percent) }
                 }
-                repo.updateTagWeights(post.tags, 8)
-                repo.updateOwnerWeight(post.owner, 3)
+                if (!isRedownload) {
+                    repo.updateTagWeights(post.tags, 8)
+                    repo.updateOwnerWeight(post.owner, 3)
+                    repo.incrementStat("stat_downloads")
+                }
                 post.isDownloaded = true
                 repo.addDownloadedPost(post)
-                repo.incrementStat("stat_downloads")
                 withContext(Dispatchers.Main) {
                     downloadingIds.remove(post.id)
                     if (position != RecyclerView.NO_POSITION) {
@@ -2149,12 +2178,19 @@ class MainActivity : AppCompatActivity() {
                     }
                     syncReactionAcrossFeeds(post)
                     if (mainPager.currentItem == 2 && viewerOverlay == null) refreshAccountData()
-                    hideDownloadProgress(450L)
+                    if (sessionId == activeDownloadSessionId) {
+                        showDownloadProgress(sessionId, 100)
+                        activeDownloadSessionId++
+                        hideDownloadProgress(450L)
+                    }
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
                     downloadingIds.remove(post.id)
-                    hideDownloadProgress(0L)
+                    if (sessionId == activeDownloadSessionId) {
+                        activeDownloadSessionId++
+                        hideDownloadProgress(0L)
+                    }
                     Toast.makeText(this@MainActivity, formatErrorMessage(e), Toast.LENGTH_LONG).show()
                 }
             }
