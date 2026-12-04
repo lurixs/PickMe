@@ -48,11 +48,27 @@ class FeedRepository(private val context: Context) {
 
     fun getPrefs() = context.getSharedPreferences("pickme_prefs", Context.MODE_PRIVATE)
 
+    private fun isExcludedFromScoring(tag: String): Boolean {
+        return tag.length <= 2 || tag in genericTags || tag.startsWith("ai_", ignoreCase = true)
+    }
+
     fun loadSeenHistory() {
         val raw = getPrefs().getString("seen_ids", "") ?: ""
         if (raw.isNotEmpty()) {
             raw.split(",").mapNotNull { it.toLongOrNull() }.forEach { seenPostIds.add(it) }
         }
+        purgeAiTagScores()
+    }
+
+    private fun purgeAiTagScores() {
+        val prefs = getPrefs()
+        val aiKeys = prefs.all.keys.filter {
+            it.startsWith("tag_score_") && it.removePrefix("tag_score_").startsWith("ai_", ignoreCase = true)
+        }
+        if (aiKeys.isEmpty()) return
+        val editor = prefs.edit()
+        aiKeys.forEach { editor.remove(it) }
+        editor.apply()
     }
 
     fun saveSeenHistory() {
@@ -95,11 +111,7 @@ class FeedRepository(private val context: Context) {
     fun updateTagWeights(tags: List<String>, delta: Int) {
         val prefs = getPrefs()
         val editor = prefs.edit()
-        val meaningfulTags = tags.filter {
-            it.length > 2 &&
-                it !in genericTags &&
-                !(delta > 0 && it.startsWith("ai_", ignoreCase = true))
-        }
+        val meaningfulTags = tags.filterNot { isExcludedFromScoring(it) }
         val targetTags = if (meaningfulTags.size > 12) meaningfulTags.shuffled().take(12) else meaningfulTags
 
         for (tag in targetTags) {
@@ -182,7 +194,7 @@ class FeedRepository(private val context: Context) {
             .mapNotNull { (key, value) ->
                 if (key.startsWith("tag_score_") && value is Int && value <= -4) {
                     val tag = key.removePrefix("tag_score_")
-                    if (tag !in manual) tag to value else null
+                    if (tag !in manual && !tag.startsWith("ai_", ignoreCase = true)) tag to value else null
                 } else null
             }
             .sortedBy { it.second }
@@ -198,12 +210,10 @@ class FeedRepository(private val context: Context) {
             if (token.contains(":")) continue
             if (token.startsWith("-")) {
                 val clean = token.removePrefix("-").lowercase()
-                if (clean.length > 2 && clean !in genericTags) negativeTags.add(clean)
+                if (!isExcludedFromScoring(clean)) negativeTags.add(clean)
             } else {
                 val clean = token.lowercase()
-                if (clean.length > 2 && clean !in genericTags && !clean.startsWith("ai_")) {
-                    positiveTags.add(clean)
-                }
+                if (!isExcludedFromScoring(clean)) positiveTags.add(clean)
             }
         }
 
@@ -486,9 +496,8 @@ class FeedRepository(private val context: Context) {
         val scoredCandidates = candidates.map { item ->
             var score = 0
             for (tag in item.tags) {
-                val tagScore = (allPrefs["tag_score_$tag"] as? Int) ?: 0
-                if (tag.startsWith("ai_", ignoreCase = true) && tagScore > 0) continue
-                score += tagScore
+                if (tag.startsWith("ai_", ignoreCase = true)) continue
+                score += (allPrefs["tag_score_$tag"] as? Int) ?: 0
             }
             score += ((allPrefs["owner_score_${item.owner}"] as? Int) ?: 0) * 2
             score += Random.nextInt(-6, 7)

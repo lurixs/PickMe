@@ -39,6 +39,9 @@ import kotlin.math.abs
 
 class MainActivity : AppCompatActivity() {
 
+    private val accentColor by lazy { Color.parseColor("#FF2E63") }
+    private val avatarBgColor by lazy { Color.parseColor("#E1839D") }
+
     private lateinit var repo: FeedRepository
     private lateinit var imageLoader: ImageLoader
     private lateinit var outerRoot: FrameLayout
@@ -298,7 +301,7 @@ class MainActivity : AppCompatActivity() {
             text = "0%"
             textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.parseColor("#E1839D"))
+            setTextColor(accentColor)
             gravity = Gravity.END
             setShadowLayer(4f, 0f, 1f, Color.BLACK)
             setPadding(0, 0, dp(12), dp(3))
@@ -311,7 +314,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         downloadFillView = View(this).apply {
-            setBackgroundColor(Color.parseColor("#E1839D"))
+            setBackgroundColor(accentColor)
         }
         downloadTrack.addView(downloadFillView, FrameLayout.LayoutParams(0, FrameLayout.LayoutParams.MATCH_PARENT))
 
@@ -389,7 +392,7 @@ class MainActivity : AppCompatActivity() {
             background = GradientDrawable().apply {
                 if (circle) shape = GradientDrawable.OVAL
                 else cornerRadius = dp(radiusDp).toFloat()
-                setColor(Color.parseColor("#E1839D"))
+                setColor(avatarBgColor)
             }
             clipToOutline = true
             layoutParams = LinearLayout.LayoutParams(sizePx, sizePx)
@@ -504,7 +507,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(56, 26, 56, 26)
             background = GradientDrawable().apply {
                 cornerRadius = 32f
-                setColor(Color.parseColor("#FF2E63"))
+                setColor(accentColor)
             }
             setOnClickListener { onRetry() }
         }
@@ -610,7 +613,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(14), dp(10), dp(14), dp(10))
             background = GradientDrawable().apply {
                 cornerRadius = dp(12).toFloat()
-                setColor(Color.parseColor("#FF2E63"))
+                setColor(accentColor)
             }
             setOnClickListener { submitSearchFromInput() }
         }
@@ -1037,7 +1040,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.parseColor("#6E6E7A"))
             gravity = Gravity.CENTER
             setPadding(dp(24), dp(24), dp(24), dp(24))
-            visibility = View.GONE
+            visibility = View.INVISIBLE
         }
     }
 
@@ -1045,11 +1048,12 @@ class MainActivity : AppCompatActivity() {
         val scroll = NestedScrollView(this).apply {
             setBackgroundColor(Color.parseColor("#0D0D10"))
             isFillViewport = true
-            visibility = View.GONE
+            visibility = View.INVISIBLE
         }
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            minimumHeight = resources.displayMetrics.heightPixels
             setPadding(dp(16), dp(16), dp(16), dp(28))
         }
 
@@ -1092,7 +1096,7 @@ class MainActivity : AppCompatActivity() {
         }
         val addIcon = ImageView(this).apply {
             setImageResource(R.drawable.ic_add)
-            setColorFilter(Color.parseColor("#FF2E63"))
+            setColorFilter(accentColor)
             layoutParams = LinearLayout.LayoutParams(dp(16), dp(16)).apply {
                 setMargins(0, 0, dp(4), 0)
             }
@@ -1120,21 +1124,20 @@ class MainActivity : AppCompatActivity() {
 
     private fun selectAccountSubtab(index: Int) {
         accountSubtabIndex = index
-        val activeColor = Color.parseColor("#FF2E63")
         val inactiveColor = Color.parseColor("#8E8E99")
 
         accountSubtabLabels.forEachIndexed { i, label ->
             val selected = i == index
             label.setTextColor(if (selected) Color.WHITE else inactiveColor)
             label.typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
-            accountSubtabBars[i].setBackgroundColor(if (selected) activeColor else Color.TRANSPARENT)
+            accountSubtabBars[i].setBackgroundColor(if (selected) accentColor else Color.TRANSPARENT)
         }
 
-        likesGridRecycler.visibility = if (index == 0) View.VISIBLE else View.GONE
-        likesEmptyText.visibility = if (index == 0 && likedGridPosts.isEmpty()) View.VISIBLE else View.GONE
-        downloadsGridRecycler.visibility = if (index == 1) View.VISIBLE else View.GONE
-        downloadsEmptyText.visibility = if (index == 1 && downloadedGridPosts.isEmpty()) View.VISIBLE else View.GONE
-        tastesScrollView.visibility = if (index == 2) View.VISIBLE else View.GONE
+        likesGridRecycler.visibility = if (index == 0) View.VISIBLE else View.INVISIBLE
+        likesEmptyText.visibility = if (index == 0 && likedGridPosts.isEmpty()) View.VISIBLE else View.INVISIBLE
+        downloadsGridRecycler.visibility = if (index == 1) View.VISIBLE else View.INVISIBLE
+        downloadsEmptyText.visibility = if (index == 1 && downloadedGridPosts.isEmpty()) View.VISIBLE else View.INVISIBLE
+        tastesScrollView.visibility = if (index == 2) View.VISIBLE else View.INVISIBLE
     }
 
     private fun refreshAccountData() {
@@ -1148,7 +1151,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             accountUserIdLabel.text = "Профиль не настроен"
             accountStatusBadge.text = "Нажмите на шестерёнку, чтобы ввести ключи"
-            accountStatusBadge.setTextColor(Color.parseColor("#FF7A99"))
+            accountStatusBadge.setTextColor(accentColor)
         }
 
         val liked = repo.getLikedPosts()
@@ -1178,7 +1181,7 @@ class MainActivity : AppCompatActivity() {
                         title = "#$tag",
                         scoreText = "+$score",
                         progressRatio = score.toFloat() / maxScore.toFloat(),
-                        barColor = Color.parseColor("#FF2E63"),
+                        barColor = accentColor,
                         onRowClick = { openSearchForQuery(tag) },
                         onRemoveClick = {
                             repo.removeTagScore(tag)
@@ -1202,7 +1205,7 @@ class MainActivity : AppCompatActivity() {
                         title = owner,
                         scoreText = "+$score",
                         progressRatio = score.toFloat() / maxOwnerScore.toFloat(),
-                        barColor = Color.parseColor("#7C4DFF"),
+                        barColor = accentColor,
                         onRowClick = { openSearchForQuery("user:$safeUser") },
                         onRemoveClick = {
                             repo.removeOwnerScore(owner)
@@ -1484,7 +1487,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(14), 0, dp(14))
             background = GradientDrawable().apply {
                 cornerRadius = dp(14).toFloat()
-                setColor(Color.parseColor("#FF2E63"))
+                setColor(accentColor)
             }
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, dp(4), 0, dp(10)) }
         }
@@ -1554,7 +1557,7 @@ class MainActivity : AppCompatActivity() {
         val resetRecsBtn = TextView(this).apply {
             text = "Сбросить веса рекомендаций"
             textSize = 15f
-            setTextColor(Color.parseColor("#FF7A99"))
+            setTextColor(accentColor)
             gravity = Gravity.CENTER
             setPadding(0, dp(13), 0, dp(13))
             background = GradientDrawable().apply {
@@ -1732,11 +1735,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateBottomBarSelection(selectedIndex: Int) {
-        val activeColor = Color.parseColor("#FF2E63")
         val inactiveColor = Color.parseColor("#8E8E99")
         navLabels.forEachIndexed { index, label ->
             val isSelected = index == selectedIndex
-            val color = if (isSelected) activeColor else inactiveColor
+            val color = if (isSelected) accentColor else inactiveColor
             label.setTextColor(color)
             label.typeface = if (isSelected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
             navIcons[index].setColorFilter(color)
@@ -1856,7 +1858,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 38, 0, 38)
             background = GradientDrawable().apply {
                 cornerRadius = 32f
-                setColor(Color.parseColor("#FF2E63"))
+                setColor(accentColor)
             }
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, 16, 0, 24) }
         }
