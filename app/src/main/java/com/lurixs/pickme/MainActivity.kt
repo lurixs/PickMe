@@ -252,7 +252,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (position == 2) {
                     refreshAccountData()
-                    resolveStoredTagsInBackground()
+                    if (accountSubtabIndex == 2) resolveTopTagsInBackground()
                 }
                 if (position != 0) {
                     hideKeyboard()
@@ -296,18 +296,17 @@ class MainActivity : AppCompatActivity() {
         } else {
             showStartupSplash()
             loadMoreFeed()
-            resolveStoredTagsInBackground()
         }
     }
 
-    private fun resolveStoredTagsInBackground() {
+    private fun resolveTopTagsInBackground() {
         val prefs = repo.getPrefs()
         val uid = prefs.getString("user_id", "") ?: ""
         val key = prefs.getString("api_key", "") ?: ""
         if (uid.isEmpty() || key.isEmpty() || tagResolveJob?.isActive == true) return
 
         tagResolveJob = lifecycleScope.launch(Dispatchers.IO) {
-            val changed = repo.resolveStoredScoreTags(uid, key)
+            val changed = repo.resolveTopUncachedTags(uid, key)
             if (changed) {
                 withContext(Dispatchers.Main) {
                     if (mainPager.currentItem == 2) refreshTastesUi()
@@ -1175,6 +1174,10 @@ class MainActivity : AppCompatActivity() {
         downloadsGridRecycler.visibility = if (index == 1) View.VISIBLE else View.INVISIBLE
         downloadsEmptyText.visibility = if (index == 1 && downloadedGridPosts.isEmpty()) View.VISIBLE else View.INVISIBLE
         tastesScrollView.visibility = if (index == 2) View.VISIBLE else View.INVISIBLE
+
+        if (index == 2 && mainPager.currentItem == 2) {
+            resolveTopTagsInBackground()
+        }
     }
 
     private fun refreshAccountData() {
@@ -2039,19 +2042,6 @@ class MainActivity : AppCompatActivity() {
         imm?.hideSoftInputFromWindow(token, 0)
     }
 
-    private fun applyPositivePostSignal(post: PostItem, strength: Float) {
-        val prefs = repo.getPrefs()
-        val uid = prefs.getString("user_id", "") ?: ""
-        val key = prefs.getString("api_key", "") ?: ""
-        lifecycleScope.launch(Dispatchers.IO) {
-            val resolved = repo.resolveTagMetadata(post.tags, uid, key)
-            repo.updateTagWeights(post.tags, strength)
-            if (resolved && mainPager.currentItem == 2 && viewerOverlay == null) {
-                withContext(Dispatchers.Main) { refreshTastesUi() }
-            }
-        }
-    }
-
     private fun evaluateEngagement() {
         if (currentPosition !in feedPosts.indices || postEnterTimeMs == 0L) return
         val elapsedMs = SystemClock.elapsedRealtime() - postEnterTimeMs
@@ -2063,8 +2053,8 @@ class MainActivity : AppCompatActivity() {
 
         when {
             elapsedMs < 1500L -> repo.updateTagWeights(post.tags, -2f)
-            elapsedMs in 4000L..9999L -> applyPositivePostSignal(post, 0.25f)
-            elapsedMs >= 10000L -> applyPositivePostSignal(post, 0.5f)
+            elapsedMs in 4000L..9999L -> repo.updateTagWeights(post.tags, 0.25f)
+            elapsedMs >= 10000L -> repo.updateTagWeights(post.tags, 0.5f)
         }
     }
 
@@ -2103,11 +2093,7 @@ class MainActivity : AppCompatActivity() {
         post.isLiked = turningOn
         targetAdapter.notifyItemChanged(position, "REACTION_UPDATE")
         if (allowRecUpdate) {
-            if (post.isLiked) {
-                applyPositivePostSignal(post, 1.0f)
-            } else {
-                repo.updateTagWeights(post.tags, -4f)
-            }
+            repo.updateTagWeights(post.tags, if (post.isLiked) 1.0f else -4f)
             repo.updateOwnerWeight(post.owner, if (post.isLiked) 2 else -2)
         }
         if (post.isLiked) repo.addLikedPost(post) else repo.removeLikedPost(post.id)
@@ -2288,9 +2274,6 @@ class MainActivity : AppCompatActivity() {
         if (!downloadingIds.add(post.id)) return
         val sessionId = ++activeDownloadSessionId
         showDownloadProgress(sessionId, 0)
-        val prefs = repo.getPrefs()
-        val uid = prefs.getString("user_id", "") ?: ""
-        val key = prefs.getString("api_key", "") ?: ""
 
         lifecycleScope.launch(Dispatchers.IO) {
             try {
@@ -2299,7 +2282,6 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (!isRedownload) {
                     if (allowRecUpdate) {
-                        repo.resolveTagMetadata(post.tags, uid, key)
                         repo.updateTagWeights(post.tags, 1.5f)
                         repo.updateOwnerWeight(post.owner, 3)
                     }
