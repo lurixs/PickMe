@@ -315,6 +315,20 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun resolveLikedPostTagsGently(tags: List<String>) {
+        val prefs = repo.getPrefs()
+        val uid = prefs.getString("user_id", "") ?: ""
+        val key = prefs.getString("api_key", "") ?: ""
+        if (uid.isEmpty() || key.isEmpty()) return
+
+        lifecycleScope.launch(Dispatchers.IO) {
+            val changed = repo.resolveTagsGently(tags, uid, key, maxResolve = 3)
+            if (changed && mainPager.currentItem == 2 && viewerOverlay == null) {
+                withContext(Dispatchers.Main) { refreshTastesUi() }
+            }
+        }
+    }
+
     private fun buildDownloadProgressOverlay() {
         downloadProgressOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -584,7 +598,7 @@ class MainActivity : AppCompatActivity() {
                 evaluateEngagement()
                 currentPosition = position
                 postEnterTimeMs = if (isSplashActive) 0L else SystemClock.elapsedRealtime()
-                if (position >= feedPosts.size - 5 && !isFeedLoading) loadMoreFeed()
+                if (position >= feedPosts.size - 7 && !isFeedLoading) loadMoreFeed()
             }
         })
 
@@ -2095,6 +2109,7 @@ class MainActivity : AppCompatActivity() {
         if (allowRecUpdate) {
             repo.updateTagWeights(post.tags, if (post.isLiked) 1.0f else -4f)
             repo.updateOwnerWeight(post.owner, if (post.isLiked) 2 else -2)
+            if (post.isLiked) resolveLikedPostTagsGently(post.tags)
         }
         if (post.isLiked) repo.addLikedPost(post) else repo.removeLikedPost(post.id)
         syncReactionAcrossFeeds(post)
@@ -2284,6 +2299,7 @@ class MainActivity : AppCompatActivity() {
                     if (allowRecUpdate) {
                         repo.updateTagWeights(post.tags, 1.5f)
                         repo.updateOwnerWeight(post.owner, 3)
+                        resolveLikedPostTagsGently(post.tags)
                     }
                     repo.incrementStat("stat_downloads")
                 }

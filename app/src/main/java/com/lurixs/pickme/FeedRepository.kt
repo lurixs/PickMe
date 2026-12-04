@@ -7,6 +7,8 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.util.Xml
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import org.xmlpull.v1.XmlPullParser
@@ -58,7 +60,9 @@ class FeedRepository(private val context: Context) {
     private val tagMetaLock = Any()
     private val tagMetaCache = mutableMapOf<String, TagMeta>()
     private var tagMetaLoaded = false
+    private val tagResolveMutex = Mutex()
     private var tagResolveCooldownUntil = 0L
+    private var lastTagRequestAtMs = 0L
 
     private val sessionPositiveGains = mutableMapOf<String, Int>()
     private val recentUsedTags = ArrayDeque<String>()
@@ -72,9 +76,7 @@ class FeedRepository(private val context: Context) {
         "detailed_background", "indoors", "outdoors", "lying", "sitting", "standing",
         "comic", "english_text", "japanese_text", "speech_bubble", "translated", "tagme", "animated", "sound",
         "patreon", "fanbox", "fantia", "pixiv", "twitter", "commission", "subscribestar", "gumroad",
-        "signature", "watermark", "uncensored", "censored", "wallpaper", "3d", "cgi", "render",
-        "blush", "open_mouth", "long_hair", "short_hair", "breasts", "large_breasts",
-        "nude", "completely_nude", "nipples", "pussy", "ass", "thighs", "navel"
+        "signature", "watermark", "uncensored", "censored", "wallpaper", "3d", "cgi", "render"
     )
 
     fun getPrefs() = context.getSharedPreferences("pickme_prefs", Context.MODE_PRIVATE)
@@ -185,16 +187,65 @@ class FeedRepository(private val context: Context) {
     }
 
     /**
-     * Resolves metadata (category and post count) only for high-scoring tags when viewing Tastes,
-     * throttled and protected by a cooldown to avoid triggering API rate limits.
+     * Resolves a small batch of uncached tags serialized through a mutex with strict
+     * spacing (700ms) and a 60s circuit breaker so API rate limits are never hit.
      */
-    suspend fun resolveTopUncachedTags(userId: String, apiKey: String, maxResolve: Int = 6): Boolean {
+    suspend fun resolveTagsGently(
+        tags: List<String>,
+        userId: String,
+        apiKey: String,
+        maxResolve: Int = 3
+    ): Boolean {
         if (userId.isBlank() || apiKey.isBlank()) return false
-        val now = System.currentTimeMillis()
-        if (now < tagResolveCooldownUntil) return false
+        return tagResolveMutex.withLock {
+            val now = System.currentTimeMillis()
+            if (now < tagResolveCooldownUntil) return@withLock false
+            loadTagMetaCache()
 
-        loadTagMetaCache()
+            val candidates = tags
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && !isExcludedFromScoring(it) && getCachedTagMeta(it) == null }
+                .distinct()
+                .take(maxResolve)
 
+            if (candidates.isEmpty()) return@withLock false
+
+            val encodedUser = URLEncoder.encode(userId, "UTF-8")
+            val encodedKey = URLEncoder.encode(apiKey, "UTF-8")
+            var resolvedAny = false
+
+            for (tag in candidates) {
+                val waitMs = 700L - (System.currentTimeMillis() - lastTagRequestAtMs)
+                if (waitMs > 0L) delay(waitMs)
+
+                lastTagRequestAtMs = System.currentTimeMillis()
+                val encodedName = URLEncoder.encode(tag, "UTF-8")
+                val urlString =
+                    "https://api.rule34.xxx/index.php?page=dapi&s=tag&q=index&json=1&limit=1&user_id=$encodedUser&api_key=$encodedKey&name=$encodedName"
+
+                val (code, body) = executeRawRequestWithCode(urlString)
+                if (code == 429 || code == 503 || code !in 200..299) {
+                    tagResolveCooldownUntil = System.currentTimeMillis() + 60_000L
+                    break
+                }
+
+                val meta = parseTagMetaResponse(tag, body)
+                if (meta != null) {
+                    synchronized(tagMetaLock) {
+                        tagMetaCache[tag] = meta
+                    }
+                    resolvedAny = true
+                }
+            }
+
+            if (resolvedAny) {
+                saveTagMetaCache()
+            }
+            resolvedAny
+        }
+    }
+
+    suspend fun resolveTopUncachedTags(userId: String, apiKey: String, maxResolve: Int = 6): Boolean {
         val candidates = getPrefs().all
             .mapNotNull { (key, value) ->
                 if (key.startsWith("tag_score_") && value is Int && value >= 4) {
@@ -204,39 +255,7 @@ class FeedRepository(private val context: Context) {
             }
             .sortedByDescending { it.second }
             .map { it.first }
-            .take(maxResolve)
-
-        if (candidates.isEmpty()) return false
-
-        val encodedUser = URLEncoder.encode(userId, "UTF-8")
-        val encodedKey = URLEncoder.encode(apiKey, "UTF-8")
-        var resolvedAny = false
-
-        for ((index, tag) in candidates.withIndex()) {
-            if (index > 0) delay(450L)
-            val encodedName = URLEncoder.encode(tag, "UTF-8")
-            val urlString =
-                "https://api.rule34.xxx/index.php?page=dapi&s=tag&q=index&json=1&limit=1&user_id=$encodedUser&api_key=$encodedKey&name=$encodedName"
-
-            val (code, body) = executeRawRequestWithCode(urlString)
-            if (code == 429 || code == 503 || code !in 200..299) {
-                tagResolveCooldownUntil = System.currentTimeMillis() + 60_000L
-                break
-            }
-
-            val meta = parseTagMetaResponse(tag, body)
-            if (meta != null) {
-                synchronized(tagMetaLock) {
-                    tagMetaCache[tag] = meta
-                }
-                resolvedAny = true
-            }
-        }
-
-        if (resolvedAny) {
-            saveTagMetaCache()
-        }
-        return resolvedAny
+        return resolveTagsGently(candidates, userId, apiKey, maxResolve = maxResolve)
     }
 
     private fun parseTagMetaResponse(targetTag: String, body: String): TagMeta? {
@@ -549,9 +568,9 @@ class FeedRepository(private val context: Context) {
                     if (meta?.type == TAG_TYPE_METADATA) continue
                     if (preferPredicate != null && !preferPredicate(tag)) continue
                     val rarityMultiplier = when {
-                        meta != null && (meta.type == TAG_TYPE_CHARACTER || meta.type == TAG_TYPE_COPYRIGHT) -> 1.5f
-                        meta != null && meta.count in 1..15_000 -> 1.3f
-                        meta != null && meta.count > 100_000 -> 0.5f
+                        meta != null && (meta.type == TAG_TYPE_CHARACTER || meta.type == TAG_TYPE_COPYRIGHT) -> 1.6f
+                        meta != null && meta.count in 1..15_000 -> 1.35f
+                        meta != null && meta.count > 100_000 -> 0.45f
                         else -> 1.0f
                     }
                     allScored.add(tag to (value * rarityMultiplier).toInt().coerceAtLeast(1))
@@ -584,7 +603,7 @@ class FeedRepository(private val context: Context) {
         val prefs = getPrefs()
         val banned = getBannedTags().toSet()
 
-        for (post in liked.shuffled().take(5)) {
+        for (post in liked.take(6).shuffled()) {
             val candidates = post.tags.filter { tag ->
                 !isExcludedFromScoring(tag) &&
                     tag !in banned &&
@@ -598,8 +617,8 @@ class FeedRepository(private val context: Context) {
                     val bonus = if (type == TAG_TYPE_CHARACTER || type == TAG_TYPE_COPYRIGHT) 20 else 0
                     prefs.getInt("tag_score_$tag", 0) + bonus
                 }
-                val first = prioritized.first()
-                val second = prioritized.drop(1).shuffled().first()
+                val first = prioritized[0]
+                val second = prioritized[1]
                 return "$first $second"
             }
         }
@@ -663,35 +682,53 @@ class FeedRepository(private val context: Context) {
             }
         }
 
-        // Rotate primary personal slot across loads to keep HTTP traffic to 2 requests per batch
-        val slotMode = loadBatchCounter % 3
-        val topOwners = getTopOwners(5)
-        val primaryQuery: String? = when {
-            slotMode == 0 && topOwners.isNotEmpty() -> {
-                "user:${topOwners.random().first.trim().replace(' ', '_')}"
-            }
-            slotMode == 2 -> {
-                pickCoOccurringPair(pickedInCall) ?: pickWeightedTag(pickedInCall)
-            }
-            else -> {
-                pickWeightedTag(pickedInCall) { tag ->
-                    val type = getCachedTagMeta(tag)?.type
-                    type == TAG_TYPE_CHARACTER || type == TAG_TYPE_COPYRIGHT
-                } ?: pickWeightedTag(pickedInCall)
-            }
+        // Slot 1 (6 posts): Character/Anime/Game or Co-occurring pair from recently liked posts
+        val firstQuery = if (loadBatchCounter % 2 == 1) {
+            pickCoOccurringPair(pickedInCall) ?: pickWeightedTag(pickedInCall) { tag ->
+                val type = getCachedTagMeta(tag)?.type
+                type == TAG_TYPE_CHARACTER || type == TAG_TYPE_COPYRIGHT
+            } ?: pickWeightedTag(pickedInCall)
+        } else {
+            pickWeightedTag(pickedInCall) { tag ->
+                val type = getCachedTagMeta(tag)?.type
+                type == TAG_TYPE_CHARACTER || type == TAG_TYPE_COPYRIGHT
+            } ?: pickWeightedTag(pickedInCall)
         }
 
         var canContinue = true
-        if (primaryQuery != null) {
-            primaryQuery.split(" ").forEach {
+        if (firstQuery != null) {
+            firstQuery.split(" ").forEach {
                 pickedInCall.add(it)
-                if (!it.startsWith("user:")) rememberUsedTag(it)
+                rememberUsedTag(it)
             }
-            canContinue = runSlot(primaryQuery, maxTake = 8)
+            canContinue = runSlot(firstQuery, maxTake = 6)
         }
 
+        // Slot 2 (6 posts): Favorite author (every 3rd batch) or second strong personal tag
         if (canContinue) {
-            val discoveryCount = if (slots.isEmpty()) 15 else 7
+            val topOwners = getTopOwners(5)
+            val secondQuery: String? = if (loadBatchCounter % 3 == 0 && topOwners.isNotEmpty()) {
+                "user:${topOwners.random().first.trim().replace(' ', '_')}"
+            } else {
+                pickWeightedTag(pickedInCall) ?: pickCoOccurringPair(emptySet())
+            }
+            if (secondQuery != null) {
+                secondQuery.split(" ").forEach {
+                    pickedInCall.add(it)
+                    if (!it.startsWith("user:")) rememberUsedTag(it)
+                }
+                canContinue = runSlot(secondQuery, maxTake = 6)
+            }
+        }
+
+        // Slot 3 (3 posts, or 15 if user has no tastes yet): light Discovery, still ranked by personal tastes
+        if (canContinue) {
+            val personalFound = slots.sumOf { it.size }
+            val discoveryCount = when {
+                personalFound == 0 -> 15
+                personalFound < 8 -> 15 - personalFound
+                else -> 3
+            }
             runSlot(null, maxTake = discoveryCount)
         }
 
@@ -725,18 +762,20 @@ class FeedRepository(private val context: Context) {
         val encodedUser = URLEncoder.encode(userId, "UTF-8")
         val encodedKey = URLEncoder.encode(apiKey, "UTF-8")
         val encodedTags = URLEncoder.encode(allTags.joinToString(" "), "UTF-8")
+        val isPairQuery = targetTag != null && targetTag.contains(" ")
         val initialPid = when {
             targetTag != null && targetTag in singlePageTags -> 0
-            ignoreSeen -> Random.nextInt(0, 12)
-            targetTag != null -> Random.nextInt(0, 8)
-            else -> Random.nextInt(0, 50)
+            isPairQuery -> Random.nextInt(0, 2)
+            ignoreSeen -> Random.nextInt(0, 10)
+            targetTag != null -> Random.nextInt(0, 6)
+            else -> Random.nextInt(0, 40)
         }
         val likedIds = getLikedIds()
         val downloadedIds = getDownloadedIds()
 
         fun requestCandidates(pid: Int): Pair<MutableList<PostItem>, Int> {
             val urlString =
-                "https://api.rule34.xxx/index.php?page=dapi&s=post&q=index&json=1&limit=25&pid=$pid&user_id=$encodedUser&api_key=$encodedKey&tags=$encodedTags"
+                "https://api.rule34.xxx/index.php?page=dapi&s=post&q=index&json=1&limit=50&pid=$pid&user_id=$encodedUser&api_key=$encodedKey&tags=$encodedTags"
             val responseText = executeApiRequest(urlString)
             if (responseText.isEmpty()) return mutableListOf<PostItem>() to 0
 
@@ -776,7 +815,7 @@ class FeedRepository(private val context: Context) {
         if (candidates.isEmpty() && targetTag != null && initialPid > 0 && rawCount == 0) {
             val fallback = requestCandidates(0)
             candidates = fallback.first
-            if (fallback.second < 25) {
+            if (fallback.second < 50) {
                 singlePageTags.add(targetTag)
             }
         }
@@ -802,7 +841,7 @@ class FeedRepository(private val context: Context) {
             }
             val topTagsScore = positiveScores.sortedDescending().take(4).sum()
             val ownerScore = ((allPrefs["owner_score_${item.owner}"] as? Int) ?: 0) * 2
-            val totalScore = topTagsScore + negativePenalty + ownerScore + Random.nextInt(-5, 6)
+            val totalScore = topTagsScore + negativePenalty + ownerScore + Random.nextInt(-4, 5)
             item to totalScore
         }.sortedByDescending { it.second }
 
